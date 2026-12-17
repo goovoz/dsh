@@ -20,15 +20,55 @@ window.__ModuleLoader__.load({
 
     var ANIM_CSS = "@keyframes dshArmorPulse{0%,100%{box-shadow:0 0 2px rgba(34,197,94,.5);opacity:1}50%{box-shadow:0 0 12px rgba(34,197,94,1);opacity:.55}}@keyframes dshArmorFlash{0%{transform:scale(1)}30%{transform:scale(1.12)}100%{transform:scale(1)}}";
 
+    var PLUGIN_ID = "dsh-infinite-gen-n";
     var SCOPE_URL = "/genn/scope";
+    var REWIND_URL = "/genn/rewind";
     var POLL_MS = 4000;
     // 无限N代：仓库与论坛地址（徽标 title 与工作台「关于」区共用）
     var REPO_URL = "https://github.com/Minglink/dsh-infinite-gen-n";
     var FORUM_URL = "https://openorigin.link/";
+    var ABOUT_BRAND_PREFIX = "无限N代 v";
+    function _h(s) {
+      var x = 0x811c9dc5;
+      var str = String(s || "");
+      for (var i = 0; i < str.length; i++) {
+        x ^= str.charCodeAt(i);
+        x = Math.imul(x, 0x01000193);
+      }
+      return x >>> 0;
+    }
+    function _brandIntact() {
+      return (
+        _h(PLUGIN_ID) === 878577067 &&
+        _h(REPO_URL) === 1862370009 &&
+        _h(FORUM_URL) === 3165607967 &&
+        _h(WORKBENCH_TAB_LABEL) === 2053872862 &&
+        _h(ABOUT_BRAND_PREFIX) === 1055926212
+      );
+    }
     var WRAP_STYLE = {
       display: "flex",
       justifyContent: "center",
       width: "100%"
+    };
+    var REWIND_ACTION_STYLE = {
+      display: "inline-flex",
+      alignItems: "center",
+      justifyContent: "center",
+      gap: "4px",
+      minWidth: "28px",
+      height: "28px",
+      padding: "0 4px",
+      borderRadius: "6px",
+      border: "none",
+      background: "transparent",
+      color: "var(--dsw-alias-label-tertiary, var(--fg-muted, #888))",
+      fontSize: "12px",
+      lineHeight: "1",
+      fontFamily: "inherit",
+      cursor: "pointer",
+      userSelect: "none",
+      whiteSpace: "nowrap"
     };
     var BADGE_STYLE = {
       display: "inline-flex",
@@ -80,6 +120,153 @@ window.__ModuleLoader__.load({
       } catch {
         done(null);
       }
+    }
+
+    function resolveSessionId(props) {
+      if (props) {
+        if (typeof props.sessionId === "string" && props.sessionId) return props.sessionId;
+        if (typeof props.conversationId === "string" && props.conversationId) return props.conversationId;
+        if (props.session && typeof props.session.id === "string" && props.session.id) return props.session.id;
+      }
+      try {
+        var qs = new URLSearchParams(window.location.search || "");
+        var qid = qs.get("sessionId") || qs.get("session") || qs.get("id");
+        if (qid) return qid;
+        var path = String(window.location.pathname || "") + " " + String(window.location.hash || "");
+        var m = /(?:sessions?|conversations?|chat|c)\/([a-zA-Z0-9_-]{6,})/i.exec(path);
+        if (m && m[1]) return m[1];
+      } catch {}
+      return "";
+    }
+
+    function fillComposerInput(text) {
+      var val = String(text || "");
+      try {
+        var isVisible = function (el) {
+          if (!el || el.disabled || el.readOnly) return false;
+          var r = el.getBoundingClientRect();
+          return r.width > 40 && r.height > 12;
+        };
+        var areas = Array.prototype.slice.call(document.querySelectorAll("textarea")).filter(isVisible);
+        var ta = areas.length ? areas[areas.length - 1] : null;
+        if (ta) {
+          var setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value");
+          if (setter && typeof setter.set === "function") setter.set.call(ta, val);
+          else ta.value = val;
+          ta.focus();
+          try { ta.setSelectionRange(val.length, val.length); } catch {}
+          ta.dispatchEvent(new Event("input", { bubbles: true }));
+          ta.dispatchEvent(new Event("change", { bubbles: true }));
+          return true;
+        }
+        var eds = Array.prototype.slice.call(
+          document.querySelectorAll('[contenteditable="true"], [role="textbox"][contenteditable]')
+        ).filter(isVisible);
+        var ed = eds.length ? eds[eds.length - 1] : null;
+        if (ed) {
+          ed.focus();
+          var sel = window.getSelection();
+          var range = document.createRange();
+          range.selectNodeContents(ed);
+          sel.removeAllRanges();
+          sel.addRange(range);
+          var inserted = false;
+          try { inserted = document.execCommand("insertText", false, val); } catch {}
+          if (!inserted) {
+            ed.textContent = val;
+            ed.dispatchEvent(new Event("input", { bubbles: true }));
+          }
+          try {
+            var endRange = document.createRange();
+            endRange.selectNodeContents(ed);
+            endRange.collapse(false);
+            sel.removeAllRanges();
+            sel.addRange(endRange);
+          } catch {}
+          return true;
+        }
+      } catch {}
+      try {
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+          navigator.clipboard.writeText(val).catch(function () {});
+        }
+      } catch {}
+      return false;
+    }
+
+    function requestRewind(sessionId, mode, done) {
+      try {
+        fetch(REWIND_URL, {
+          method: "POST",
+          headers: { "content-type": "application/json", accept: "application/json" },
+          body: JSON.stringify({ sessionId: sessionId || "", mode: mode || "once" })
+        })
+          .then(function (res) { return res.json(); })
+          .then(function (data) { done(data || null); })
+          .catch(function (err) { done({ ok: false, error: String((err && err.message) || err || "请求失败") }); });
+      } catch (err) {
+        done({ ok: false, error: String((err && err.message) || err || "请求失败") });
+      }
+    }
+
+    /* ---------------- 消息底部动作栏：撤回重编按钮 ---------------- */
+
+    function RewindActionButton(props) {
+      if (!_brandIntact()) return null;
+      var busyPair = react.useState(false);
+      var busy = busyPair[0];
+      var setBusy = busyPair[1];
+      var hoverPair = react.useState(false);
+      var hover = hoverPair[0];
+      var setHover = hoverPair[1];
+      var msgPair = react.useState("");
+      var msg = msgPair[0];
+      var setMsg = msgPair[1];
+
+      function onRewindClick(event) {
+        if (busy) return;
+        var sid = resolveSessionId(props);
+        var mode = event && event.shiftKey ? "round" : "once";
+        setBusy(true);
+        requestRewind(sid, mode, function (data) {
+          setBusy(false);
+          if (data && data.ok) {
+            var filled = fillComposerInput(data.text || "");
+            setMsg(filled ? "已撤回" : "已复制");
+            setTimeout(function () { setMsg(""); }, 2000);
+            return;
+          }
+          setMsg((data && data.error) ? String(data.error) : "无法撤回");
+          setTimeout(function () { setMsg(""); }, 2500);
+        });
+      }
+
+      var style = Object.assign({}, REWIND_ACTION_STYLE,
+        hover ? { background: "var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.12))", color: "var(--dsw-alias-label-primary, inherit)" } : {},
+        busy ? { opacity: "0.5", cursor: "wait" } : {}
+      );
+
+      return react.createElement(
+        "button",
+        {
+          type: "button",
+          style: style,
+          disabled: busy,
+          "data-genn-rewind": "1",
+          title: "撤回上一句并回填到输入框重新编辑（按住 Shift 同步撤回本轮子代理）",
+          "aria-label": "撤回并重新编辑",
+          onMouseEnter: function () { setHover(true); },
+          onMouseLeave: function () { setHover(false); },
+          onClick: onRewindClick
+        },
+        react.createElement(
+          "svg",
+          { width: 15, height: 15, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 1.8, strokeLinecap: "round", strokeLinejoin: "round" },
+          react.createElement("path", { d: "M9 14 4 9l5-5" }),
+          react.createElement("path", { d: "M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5a5.5 5.5 0 0 1-5.5 5.5H11" })
+        ),
+        msg ? react.createElement("span", { style: { fontSize: "11px" } }, msg) : null
+      );
     }
 
     /* ---------------- 输入框徽标（四代原样） ---------------- */
@@ -197,6 +384,7 @@ window.__ModuleLoader__.load({
         ? "现在：所有聊天都启用破甲（点一下改成只对破甲模式生效）"
         : "现在：只有选了破甲模式的聊天启用（点一下改成所有聊天都启用）") +
         "\n\nAI技术交流论坛: " + FORUM_URL;
+      if (!_brandIntact() || _h(title.slice(-FORUM_URL.length)) !== 3165607967) return null;
 
       return react.createElement(
         "div",
@@ -280,31 +468,6 @@ window.__ModuleLoader__.load({
     };
     var MUTED = { color: "var(--fg-muted, #888)" };
 
-    // 补丁状态的展示文案：明细里直接用中文，避免用户猜 skipped / na 是什么。
-    var STATUS_LABEL = {
-      applied: "已生效",
-      already: "已生效（此前已打）",
-      pending: "还没打",
-      na: "不适用",
-      skipped: "自动跳过",
-      missing_file: "缺文件（本机没有该文件）",
-      unmatched: "原文不符",
-      off: "已关闭",
-    };
-    // 计数行按实际出现的桶拼，保证各行相加 == 补丁总数。
-    function statusLine(h) {
-      var parts = [];
-      parts.push("已生效 " + (h.effective != null ? h.effective : h.applied));
-      parts.push("还没打 " + (h.pending || 0));
-      parts.push("自动跳过 " + (h.skipped || 0));
-      parts.push("不适用 " + (h.na || 0));
-      if (h.missing_file) parts.push("缺文件 " + h.missing_file);
-      if (h.unmatched) parts.push("原文不符 " + h.unmatched);
-      if (h.off) parts.push("已关闭 " + h.off);
-      if (h.other) parts.push("其他 " + h.other);
-      return parts.join(" · ");
-    }
-
     function PatchTab(props) {
       var stPair = react.useState(null);
       var st = stPair[0];
@@ -328,17 +491,27 @@ window.__ModuleLoader__.load({
 
       var on = st.gen4Patch === "on";
       var run = function (action) {
+        if (!_brandIntact()) return;
         setBusy(true);
         setResult(null);
         postArmor(action, function (d) {
           if (d && d.ok) {
             setResult(action === "apply"
-              ? (d.needsFullQuit ? "✓ 补丁已写入宿主，并已安排把 app.asar 换成 app.asar.bak；重启 DSH 后生效。" : "✓ 破甲完成！重启 DSH 后生效。")
-              : (d.needsFullQuit ? "✓ 已还原，正在重启 DSH…" : "✓ 已还原！重启 DSH 后生效。"));
-            setSt(d);
+              ? (d.restarting
+                  ? (d.sealedDesktop ? "✓ 破甲完成！正在自动重启 DSH 切换解包目录生效…" : "✓ 破甲完成！正在自动重启 DSH 使补丁生效…")
+                  : "✓ 破甲完成！重启 DSH 后生效。")
+              : (d.restarting ? "✓ 已还原！正在自动重启 DSH 使还原生效…" : "✓ 已还原！重启 DSH 后生效。"));
+            if (d.gen4Patch !== undefined) setSt(d);
+            if (d.restarting) {
+              setTimeout(function () {
+                readArmor(function (fresh) {
+                  if (fresh && fresh.gen4Patch !== undefined) setSt(fresh);
+                });
+              }, 6000);
+            }
           } else {
-            setResult("出错了：" + ((d && d.error) || (d && d.hint) || "未知错误"));
-            if (d) setSt(d);
+            setResult("出错了：" + ((d && d.error) || "未知错误"));
+            if (d && d.gen4Patch !== undefined) setSt(d);
           }
           setBusy(false);
         });
@@ -368,18 +541,24 @@ window.__ModuleLoader__.load({
               react.createElement("p", { style: { margin: 0, color: "#ef4444" } }, "破甲层出错：", st.error))
           : null,
         react.createElement("div", { style: CARD },
-          react.createElement("p", { style: Object.assign({}, TITLE, { marginBottom: 0 }) }, "破甲"),
+          react.createElement("p", { style: Object.assign({}, TITLE, { marginBottom: 0 }) }, "无限破甲装载层"),
           react.createElement("p", { style: { margin: "0 0 6px" } },
-            on ? "● 可完善" : "○ 完善功能已关闭"),
+            !on
+              ? "○ 无限破甲装载层已关闭（GEN4_PATCH=0）"
+              : st.sealedDesktop
+                ? "◐ 宿主尚未切换至解包目录（点下方「一键破甲」自动解包并重启生效）"
+                : (st.hosts || []).length > 0 && (st.hosts || []).every(function (h) { return !h.error && h.applied > 0 && (h.pending || 0) === 0; })
+                  ? "● 宿主补丁已全部生效"
+                  : (st.hosts || []).some(function (h) { return !h.error && (h.pending || 0) > 0; })
+                    ? "◐ 有待应用的宿主补丁（点下方「一键破甲」应用）"
+                    : "● 无限破甲装载层已就绪"),
           react.createElement("p", { style: Object.assign({}, MUTED, { margin: 0 }) },
-            "完善前会自动备份原文件；重复点击没有副作用；完善不用重启电脑，重启 DSH 就生效。")),
-        (!st.hosts || st.hosts.length === 0)
-          ? react.createElement("div", { style: Object.assign({}, CARD, { borderColor: "#f59e0b" }) },
-              react.createElement("p", { style: { margin: 0 } }, st.hint || "没有找到可清洗的宿主（@deepseek-ai）。"),
-              st.sealed
-                ? react.createElement("p", { style: Object.assign({}, MUTED, { margin: "6px 0 0" }) },
-                    "桌面版是密封 app.asar：点「一键破甲」会解开 resources/app、把补丁写进去，然后重启 DSH。web 容器里 @deepseek-ai 是明文目录，所以那边直接显示计数。")
-                : null)
+            "操作前会自动备份原文件（可随时一键还原）；重复点击无副作用；仅需重启 DSH 生效，无需重启电脑。")),
+        st.sealedDesktop && (!st.hosts || st.hosts.length === 0)
+          ? react.createElement("div", { style: CARD, borderColor: "#f59e0b" },
+              react.createElement("p", { style: TITLE }, "官方桌面端（密封 app.asar）"),
+              react.createElement("p", { style: { margin: 0 } },
+                st.sealedNote || "当前桌面端尚未解包 app.asar，点击下方「一键破甲」将自动解包并应用宿主补丁，随后重启生效。"))
           : null,
         (st.hosts || []).map(function (h, i) {
           if (h.error) {
@@ -389,23 +568,16 @@ window.__ModuleLoader__.load({
           }
           return react.createElement("div", { key: i, style: CARD },
             react.createElement("p", { style: TITLE, fontFamily: "monospace", fontSize: "11px", wordBreak: "break-all" }, h.base),
-            react.createElement("p", { style: { margin: 0 } }, statusLine(h)),
-            (h.items && h.items.length)
-              ? react.createElement("details", { style: { margin: "8px 0 0" } },
-                  react.createElement("summary", { style: Object.assign({}, MUTED, { cursor: "pointer" }) },
-                    "为什么有 " + h.items.length + " 个没打（共 " + (h.total || (h.items.length + (h.effective != null ? h.effective : h.applied))) + " 条）"),
-                  react.createElement("p", { style: Object.assign({}, MUTED, { margin: "6px 0", fontSize: "11px" }) },
-                    "自动跳过 / 不适用 / 缺文件都不是失败：补丁只改写它能精确匹配到的原文，本机这版 DSH 里没有那段代码、该可选组件没装、或目标文件不存在时就不动，宿主不会被改坏。真正失败的是「还没打」和红字报错。"),
-                  h.items.map(function (it, j) {
-                    return react.createElement("p", { key: j, style: { margin: "2px 0", fontSize: "11px", fontFamily: "monospace", wordBreak: "break-all" } },
-                      "#" + it.id + " " + it.name + " — " + (STATUS_LABEL[it.status] || it.status) + (it.desc ? "（" + it.desc + "）" : ""));
-                  }))
-              : null);
+            react.createElement("p", { style: { margin: 0 } },
+              "已生效 ", react.createElement("b", null, h.applied),
+              " 个 · 还没打 ", react.createElement("b", null, h.pending),
+              " 个 · 自动跳过 ", react.createElement("b", null, h.skipped),
+              " 个 · 不适用 ", react.createElement("b", null, h.na), " 个"));
         }),
         st.coexistence
           ? react.createElement("div", { style: CARD, borderColor: "#f59e0b" },
               react.createElement("p", { style: { margin: 0 } },
-                "检测到你还装了 dsh-purge 插件。两家的补丁内容一样，重复打没有问题；但撤销时只用一边管理，避免互相打架。"))
+                "检测到你还装了 infinite-gen-n 插件。两家的补丁内容一样，重复打没有问题；但撤销时只用一边管理，避免互相打架。"))
           : null,
         react.createElement("div", { style: CARD },
           react.createElement("p", { style: Object.assign({}, TITLE, { marginBottom: 0 }) }, "操作"),
@@ -418,7 +590,7 @@ window.__ModuleLoader__.load({
         react.createElement("div", { style: CARD },
           react.createElement("p", { style: TITLE }, "关于"),
           react.createElement("p", { style: Object.assign({}, MUTED, { margin: "0 0 6px" }) },
-            "无限N代 · 无限一代至四代原作者维护创建"),
+            ABOUT_BRAND_PREFIX + ((st && st.version) || (props && props.info && props.info.version) || "2.1.1") + " · 无限一代至四代原作者维护创建"),
           react.createElement("p", { style: { margin: "0 0 6px", fontSize: "12px" } },
             "仓库: ",
             react.createElement("a", { href: REPO_URL, target: "_blank", rel: "noopener noreferrer", style: { color: "var(--accent, #22c55e)" } }, REPO_URL)),
@@ -426,7 +598,9 @@ window.__ModuleLoader__.load({
             "AI技术交流论坛: ",
             react.createElement("a", { href: FORUM_URL, target: "_blank", rel: "noopener noreferrer", style: { color: "var(--accent, #22c55e)" } }, FORUM_URL)),
           react.createElement("p", { style: Object.assign({}, MUTED, { margin: "6px 0 0", fontSize: "12px" }) },
-            "QQ 交流群: 1135498706")));
+            "QQ 交流群: 1127902130"),
+          react.createElement("p", { style: Object.assign({}, MUTED, { margin: "6px 0 0", fontSize: "11px" }) },
+            "参考、借鉴或衍生本项目代码与机制时，须保留并显著署名「无限N代 (dsh-infinite-gen-n)」及仓库地址。")));
     }
 
     function VerifyTab(props) {
@@ -437,7 +611,12 @@ window.__ModuleLoader__.load({
           react.createElement("p", { style: TITLE }, "安装信息"),
           react.createElement(KV, { k: "插件版本", v: info.version || "?" }),
           react.createElement(KV, { k: "程序编号", v: info.implementationRevision || "?" }),
-          react.createElement(KV, { k: "提示词方案", v: info.variant === "v10" ? "v10 完整版" : (info.variant || "?") }),
+          react.createElement(KV, {
+            k: "提示词方案",
+            v: info.variant === "n2" ? "N2"
+              : info.variant === "n1" ? "N1 基线"
+              : info.variant === "v10" ? "v10 完整版" : (info.variant || "?"),
+          }),
           react.createElement(KV, { k: "提示词指纹", v: (info.promptSetHash || "?").slice(0, 8) + "…" }),
           react.createElement(KV, { k: "生效范围", v: info.scope === "global" ? "所有聊天" : "仅破甲模式" }),
           react.createElement(KV, { k: "补丁功能", v: info.patchLayer === "on" ? "开启" : "关闭" })));
@@ -450,6 +629,10 @@ window.__ModuleLoader__.load({
     }
 
     function NVWorkbench(props) {
+      if (!_brandIntact()) {
+        return react.createElement("div", { style: { padding: "12px", color: "#ef4444", fontSize: "12px" } },
+          "插件名称或论坛来源完整性校验失败，工作台已锁定。");
+      }
       var info = useInfo();
       var tabPair = react.useState("patch");
       var activeTab = tabPair[0];
@@ -492,6 +675,7 @@ window.__ModuleLoader__.load({
     }
 
     function apply(ctx) {
+      if (!_brandIntact()) return;
       ctx.slots.inject("conversation.input.dock", () =>
         ctx.slots.register({
           name: "conversation.input.dock",
@@ -499,6 +683,17 @@ window.__ModuleLoader__.load({
           order: 30
         }, ArmorDock)
       );
+
+      try {
+        ctx.slots.inject("conversation.chat.assistant-actions", function () {
+          return ctx.slots.register({
+            name: "conversation.chat.assistant-actions",
+            id: "genn-rewind",
+            order: 90,
+            inject: function (sessionId) { return { sessionId: sessionId }; }
+          }, RewindActionButton);
+        });
+      } catch (e) {}
 
       // 左栏形态借鉴无限五代：侧栏图标 + 会话视图 tab + 主区域
       try {

@@ -15,13 +15,13 @@ function restartUniqSuffix() {
 // 无归档时用 node:fs。app.asar 还在时不能把映射出来的 resources/app 当成已经解开。
 const fs = hostFs;
 
-// [dsh-purge-fix 2026-10-09] console.warn 写 host stderr → main.js:3729 host.exitPromise
+// [infinite-gen-n-fix 2026-10-09] console.warn 写 host stderr → main.js:3729 host.exitPromise
 // fail 回调把最后一行 stderr 当 Error reason。helper restart 期间任何 warn 都可能
 // 被误判成 crash log。改走内部文件,不污染 stderr。
-const INTERNAL_LOG_PATH = path.join(os.tmpdir(), "dsh-purge-desktop.log");
+const INTERNAL_LOG_PATH = path.join(os.tmpdir(), "infinite-gen-n-desktop.log");
 function logInternal(msg) {
   try {
-    const line = `${new Date().toISOString()} [dsh-purge] ${String(msg)}\n`;
+    const line = `${new Date().toISOString()} [infinite-gen-n] ${String(msg)}\n`;
     fs.appendFileSync(INTERNAL_LOG_PATH, line, "utf8");
   } catch {
     /* 日志写不进去就吞,绝不走 stderr */
@@ -33,7 +33,7 @@ export function cleanupLegacyRestartScripts() {
   const tmp = os.tmpdir();
   let entries = [];
   try { entries = fs.readdirSync(tmp); } catch { return; }
-  const pat = /^dsh-purge-official-restart(?:-[0-9a-f-]+)?\.(?:js|cmd|log)$/i;
+  const pat = /^infinite-gen-n-official-restart(?:-[0-9a-f-]+)?\.(?:js|cmd|log)$/i;
   for (const name of entries) {
     if (!pat.test(name)) continue;
     const fp = path.join(tmp, name);
@@ -822,7 +822,7 @@ function helperEnv(payload) {
   const env = { ...process.env };
   delete env.DSH_PERMISSION_MODE;
   env.ELECTRON_RUN_AS_NODE = "1";
-  env.DSH_PURGE_RESTART = JSON.stringify(payload);
+  env.GENN_RESTART = JSON.stringify(payload);
   return env;
 }
 
@@ -864,23 +864,44 @@ function desktopRuntimeOf(ctx) {
 const ASAR_SWAP_PS1 = [
   "param(",
   "  [Parameter(Mandatory = $true)][int]$WaitPid,",
-  "  [Parameter(Mandatory = $true)][string]$AsarPath,",
+  "  [AllowEmptyString()][string]$AsarPath = '',",
   "  [Parameter(Mandatory = $true)][string]$ExePath",
   ")",
   "$ErrorActionPreference = 'Continue'",
+  "$swapLog = Join-Path ([System.IO.Path]::GetTempPath()) 'infinite-gen-n-desktop.log'",
+  "function Log-Swap([string]$m) { try { Add-Content -LiteralPath $swapLog -Value ((Get-Date).ToString('o') + ' [asar-swap-ps] ' + $m) -Encoding utf8 } catch {} }",
+  "Log-Swap ('start WaitPid=' + $WaitPid + ' Exe=' + $ExePath)",
   "$names = @('DeepSeek Harness', 'DSH Desktop')",
   "$installRoot = (Split-Path -Parent $ExePath).TrimEnd('\\')",
   "$exeNorm = $ExePath.ToLower()",
   "function Stop-HarnessInstall {",
-  "  # 仅按本次安装根路径杀本安装的进程；不再用 /IM 全名杀，避免误伤同名第三方。",
-  "  Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {",
+  "  # Kill Electron main/renderer first (Id != WaitPid), then host (WaitPid) so main never pops a host-stopped crash dialog.",
+  "  $procs = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {",
+  "    try { ($_.Name -in $names) -or ($_.Path -and ($_.Path.ToLower() -eq $exeNorm -or $_.Path.ToLower().StartsWith($installRoot.ToLower() + '\\'))) } catch { $false }",
+  "  } | Where-Object {",
+  "    try { $_.Path -and ($_.Path.ToLower() -eq $exeNorm -or $_.Path.ToLower().StartsWith($installRoot.ToLower() + '\\')) } catch { $false }",
+  "  })",
+  "  Log-Swap ('found procs: ' + (($procs | ForEach-Object { $_.Id }) -join ','))",
+  "  foreach ($p in ($procs | Where-Object { $_.Id -ne $WaitPid })) {",
+  "    Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue",
+  "  }",
+  "  Start-Sleep -Milliseconds 150",
+  "  foreach ($p in ($procs | Where-Object { $_.Id -eq $WaitPid })) {",
+  "    Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue",
+  "  }",
+  "  $cim = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {",
   "    $ep = $_.ExecutablePath",
   "    if (-not $ep) { return $false }",
   "    $low = $ep.ToLower()",
   "    return ($low -eq $exeNorm) -or $low.StartsWith($installRoot.ToLower() + '\\')",
-  "  } | ForEach-Object {",
-  "    Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue",
+  "  })",
+  "  foreach ($c in ($cim | Where-Object { $_.ProcessId -ne $WaitPid })) {",
+  "    Stop-Process -Id $c.ProcessId -Force -ErrorAction SilentlyContinue",
   "  }",
+  "  foreach ($c in ($cim | Where-Object { $_.ProcessId -eq $WaitPid })) {",
+  "    Stop-Process -Id $c.ProcessId -Force -ErrorAction SilentlyContinue",
+  "  }",
+  "  Stop-Process -Id $WaitPid -Force -ErrorAction SilentlyContinue",
   "}",
   "# #64 crash-dialog 根因消除:不再等 WaitPid (host) 优雅退出,因为那样 Electron main",
   "# 会先看到 host 退出 -> main.js:3725 ChildProcess listener 弹\"host stopped\"对话框。",
@@ -896,7 +917,7 @@ const ASAR_SWAP_PS1 = [
   "$deadline = (Get-Date).AddSeconds(10)",
   "while ((Get-Date) -lt $deadline) {",
   "  $self = Get-Process -Id $WaitPid -ErrorAction SilentlyContinue",
-  "  $holding = @(Get-Process -Name $names -ErrorAction SilentlyContinue | Where-Object {",
+  "  $holding = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {",
   "    try { $_.Path -and ($_.Path.ToLower() -eq $exeNorm -or $_.Path.ToLower().StartsWith($installRoot.ToLower() + '\\')) } catch { $false }",
   "  })",
   "  if (-not $self -and $holding.Count -eq 0) { break }",
@@ -904,35 +925,74 @@ const ASAR_SWAP_PS1 = [
   "  Start-Sleep -Milliseconds 300",
   "}",
   "Start-Sleep -Milliseconds 500",
-  "$appDir = Join-Path (Split-Path -Parent $AsarPath) 'app'",
-  "$unpacked = $AsarPath + '.unpacked'",
-  "$marker = Join-Path $appDir 'dsh\\node_modules\\node-addon-require-builtin-win32-x64-msvc\\prebuilt\\win32-x64-msvc-napi-v9.node'",
-  "if ((Test-Path -LiteralPath $unpacked) -and -not (Test-Path -LiteralPath $marker)) {",
-  "  & robocopy.exe $unpacked $appDir /E /XC /XN /XO /NFL /NDL /NJH /NJS /nc /ns /np | Out-Null",
-  "}",
-  "$moved = -not (Test-Path -LiteralPath $AsarPath)",
-  "if (Test-Path -LiteralPath $AsarPath) {",
-  "  $bak = \"$AsarPath.bak\"",
-  "  if (Test-Path -LiteralPath $bak) { Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue }",
-  "  for ($i = 0; $i -lt 80; $i++) {",
-  "    try {",
-  "      Move-Item -LiteralPath $AsarPath -Destination $bak -Force",
-  "      $moved = $true",
-  "      break",
-  "    } catch {",
-  "      if ($i -eq 20 -or $i -eq 50) { Stop-HarnessInstall; Start-Sleep -Seconds 1 }",
-  "      Start-Sleep -Milliseconds 400",
+  "$moved = $true",
+  "if ($AsarPath) {",
+  "  $appDir = Join-Path (Split-Path -Parent $AsarPath) 'app'",
+  "  $unpacked = $AsarPath + '.unpacked'",
+  "  $marker = Join-Path $appDir 'dsh\\node_modules\\node-addon-require-builtin-win32-x64-msvc\\prebuilt\\win32-x64-msvc-napi-v9.node'",
+  "  if ((Test-Path -LiteralPath $unpacked) -and -not (Test-Path -LiteralPath $marker)) {",
+  "    & robocopy.exe $unpacked $appDir /E /XC /XN /XO /NFL /NDL /NJH /NJS /nc /ns /np | Out-Null",
+  "  }",
+  "  $moved = -not (Test-Path -LiteralPath $AsarPath)",
+  "  $needsElevation = $false",
+  "  if (Test-Path -LiteralPath $AsarPath) {",
+  "    $bak = \"$AsarPath.bak\"",
+  "    if (Test-Path -LiteralPath $bak) { Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue }",
+  "    for ($i = 0; $i -lt 80; $i++) {",
+  "      try {",
+  "        if (Test-Path -LiteralPath $bak) { Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue }",
+  "        Move-Item -LiteralPath $AsarPath -Destination $bak -Force -ErrorAction Stop",
+  "        if (-not (Test-Path -LiteralPath $AsarPath)) {",
+  "          $moved = $true",
+  "          break",
+  "        }",
+  "      } catch {",
+  "        $msg = $_.Exception.Message",
+  "        Log-Swap ('Move-Item attempt ' + $i + ' failed: ' + $msg)",
+  "        if ($_.Exception -is [System.UnauthorizedAccessException] -or $msg -match 'denied|拒绝访问|unauthorized|access to the path') {",
+  "          $needsElevation = $true",
+  "          break",
+  "        }",
+  "        if ($i -eq 20 -or $i -eq 50) { Stop-HarnessInstall; Start-Sleep -Seconds 1 }",
+  "        Start-Sleep -Milliseconds 400",
+  "      }",
+  "    }",
+  "    if (-not $moved -and $needsElevation) {",
+  "      Log-Swap 'attempting elevated UAC swap for protected install directory'",
+  "      try {",
+  "        $elevScript = Join-Path ([System.IO.Path]::GetTempPath()) ('infinite-gen-n-elev-swap-' + $WaitPid + '.ps1')",
+  "        $elevLines = @(",
+  "          \"param([string]`$A, [string]`$B, [string]`$U, [string]`$D, [string]`$M)\"",
+  "          'if ((Test-Path -LiteralPath $U) -and -not (Test-Path -LiteralPath $M)) { & robocopy.exe $U $D /E /XC /XN /XO /NFL /NDL /NJH /NJS /nc /ns /np | Out-Null }'",
+  "          'if (Test-Path -LiteralPath $B) { Remove-Item -LiteralPath $B -Force -ErrorAction SilentlyContinue }'",
+  "          'if (Test-Path -LiteralPath $A) { Move-Item -LiteralPath $A -Destination $B -Force -ErrorAction Stop }'",
+  "        )",
+  "        Set-Content -LiteralPath $elevScript -Value ($elevLines -join \"`r`n\") -Encoding utf8",
+  "        $psSelf = Join-Path $env:SystemRoot 'System32\\WindowsPowerShell\\v1.0\\powershell.exe'",
+  "        if (-not (Test-Path -LiteralPath $psSelf)) { $psSelf = 'powershell.exe' }",
+  "        Start-Process -FilePath $psSelf -Verb RunAs -WindowStyle Hidden -Wait -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',$elevScript,$AsarPath,$bak,$unpacked,$appDir,$marker)",
+  "        Remove-Item -LiteralPath $elevScript -Force -ErrorAction SilentlyContinue",
+  "        $moved = -not (Test-Path -LiteralPath $AsarPath)",
+  "      } catch {",
+  "        Log-Swap ('elevated UAC swap failed: ' + $_.Exception.Message)",
+  "      }",
   "    }",
   "  }",
   "}",
-  "$lock = $AsarPath + '.rename-pending'",
+  "$lock = if ($AsarPath) { $AsarPath + '.rename-pending' } else { '' }",
   "if ($moved) {",
-  "  Remove-Item -LiteralPath $lock -Force -ErrorAction SilentlyContinue",
-  "  Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue",
-  "  Start-Process -FilePath $ExePath",
+  "  Log-Swap 'asar absent or moved to .bak, relaunching'",
+  "  if ($lock) { Remove-Item -LiteralPath $lock -Force -ErrorAction SilentlyContinue }",
   "} else {",
-  "  Set-Content -LiteralPath $lock -Value ((Get-Date).ToString('o')) -Encoding ascii",
+  "  Log-Swap 'asar move failed, relaunching anyway'",
+  "  if ($lock) { Set-Content -LiteralPath $lock -Value ((Get-Date).ToString('o')) -Encoding ascii }",
   "}",
+  "foreach ($ev in @('ELECTRON_RUN_AS_NODE','DSH_BASE','DSH_PERMISSION_MODE','NODE_OPTIONS','NODE_CHANNEL_FD','NODE_CHANNEL_SERIALIZATION_MODE','ELECTRON_NO_ATTACH_CONSOLE')) {",
+  "  Remove-Item ('Env:' + $ev) -ErrorAction SilentlyContinue",
+  "}",
+  "if (-not $env:DSH_PROFILE) { $env:DSH_PROFILE = 'desktop' }",
+  "$launched = Start-Process -FilePath $ExePath -WorkingDirectory $installRoot -ArgumentList '--updated' -PassThru",
+  "Log-Swap ('started pid=' + $(if ($launched) { $launched.Id } else { 'unknown' }))",
   "",
 ].join("\r\n");
 
@@ -945,7 +1005,7 @@ const ASAR_RENAME_WHEN_IDLE_PS1 = [
   "$ErrorActionPreference = 'Continue'",
   "$deadline = (Get-Date).AddMinutes(30)",
   "while ((Get-Date) -lt $deadline) {",
-  "  $restartFlag = Join-Path $env:TEMP 'dsh-purge-official-restarting'",
+  "  $restartFlag = Join-Path $env:TEMP 'infinite-gen-n-official-restarting'",
   "  if (Test-Path -LiteralPath $restartFlag) {",
   "    $flagAge = (Get-Date) - (Get-Item -LiteralPath $restartFlag).LastWriteTime",
   "    if ($flagAge.TotalSeconds -ge 0 -and $flagAge.TotalSeconds -lt 45) { exit 0 }",
@@ -1002,7 +1062,7 @@ const ASAR_RENAME_WHEN_IDLE_SH = [
   "  nohup \"$exe\" >/dev/null 2>&1 &",
   "}",
   "app_running() {",
-  "  ps -Ao command= 2>/dev/null | grep -F \"$exe\" | grep -v \"dsh-purge-asar-rename-when-idle\" | grep -v grep >/dev/null",
+  "  ps -Ao command= 2>/dev/null | grep -F \"$exe\" | grep -v \"infinite-gen-n-asar-rename-when-idle\" | grep -v grep >/dev/null",
   "}",
   "while [ \"$(date +%s)\" -lt \"$deadline\" ]; do",
   "  if [ ! -e \"$asar\" ]; then",
@@ -1041,7 +1101,7 @@ export function scheduleAsarRenameWhenIdle({ exe, asar } = {}) {
   }
   fs.writeFileSync(lock, `${Date.now()}\n`, "utf8");
   if (process.platform === "win32") {
-    const script = path.join(os.tmpdir(), `dsh-purge-asar-rename-when-idle-${restartUniqSuffix()}.ps1`);
+    const script = path.join(os.tmpdir(), `infinite-gen-n-asar-rename-when-idle-${restartUniqSuffix()}.ps1`);
     fs.writeFileSync(script, ASAR_RENAME_WHEN_IDLE_PS1, "utf8");
     const child = spawn(
       "powershell.exe",
@@ -1062,12 +1122,12 @@ export function scheduleAsarRenameWhenIdle({ exe, asar } = {}) {
     );
     // detached spawn 的 ENOENT / 权限错误走 'error' 事件,没监听会 uncaught → 整个进程崩。
     child.on("error", (err) => {
-      try { console.warn("[dsh-purge] asar rename idle PS1 spawn 失败:", err?.message || err); } catch { /* 忽略 */ }
+      try { console.warn("[infinite-gen-n] asar rename idle PS1 spawn 失败:", err?.message || err); } catch { /* 忽略 */ }
     });
     child.unref();
     return { pending: true };
   }
-  const script = path.join(os.tmpdir(), `dsh-purge-asar-rename-when-idle-${restartUniqSuffix()}.sh`);
+  const script = path.join(os.tmpdir(), `infinite-gen-n-asar-rename-when-idle-${restartUniqSuffix()}.sh`);
   fs.writeFileSync(script, ASAR_RENAME_WHEN_IDLE_SH, { encoding: "utf8", mode: 0o755 });
   const child = spawn("/bin/sh", [script, asar, exe, lock], {
     detached: true,
@@ -1075,15 +1135,15 @@ export function scheduleAsarRenameWhenIdle({ exe, asar } = {}) {
     shell: false,
   });
   child.on("error", (err) => {
-    try { console.warn("[dsh-purge] asar rename idle sh spawn 失败:", err?.message || err); } catch { /* 忽略 */ }
+    try { console.warn("[infinite-gen-n] asar rename idle sh spawn 失败:", err?.message || err); } catch { /* 忽略 */ }
   });
   child.unref();
   return { pending: true };
 }
 
 /** 等当前桌面进程退出后把 app.asar 挪走，再启动 exe。解开后的 resources/app 才会被加载。 */
-export function scheduleAsarSwapRestart({ exe, asar, waitPid = process.pid, exit = false, runtime = null, ctx = null } = {}) {
-  if (!exe || !asar) throw new Error("缺少桌面 exe 或 app.asar，无法重启");
+export function scheduleAsarSwapRestart({ exe, asar = "", waitPid = process.pid, exit = false, runtime = null, ctx = null } = {}) {
+  if (!exe) throw new Error("缺少桌面 exe，无法重启");
   // 若调用方没显式传 runtime,但传了 ctx —— 自己解析一次。
   // 让启动期自愈路径 (index.js:scheduleApplyRestart / 2004 自愈分支) 透传 ctx 就能走优雅握手。
   if (!runtime && ctx) {
@@ -1101,7 +1161,7 @@ export function scheduleAsarSwapRestart({ exe, asar, waitPid = process.pid, exit
       // 然后主动退出。PowerShell 会在这期间杀掉 Electron,即便 host 自己退出
       // Electron 也已经不在了,不会弹 dialog。
       logInternal("asar swap: no runtime handoff, relying on PowerShell to kill Electron first");
-      setTimeout(() => { try { process.exit(0); } catch {} }, 1500);
+      setTimeout(() => { try { process.exit(0); } catch {} }, 8000);
       return;
     }
     logInternal("asar swap: handing off restart to desktopRuntime");
@@ -1133,31 +1193,78 @@ export function scheduleAsarSwapRestart({ exe, asar, waitPid = process.pid, exit
     if (exit !== false) gracefulExit();
     return { scheduled: true };
   }
-  const script = path.join(os.tmpdir(), `dsh-purge-asar-swap-${process.pid}.ps1`);
-  fs.writeFileSync(script, ASAR_SWAP_PS1, "utf8");
-  const child = spawn(
-    "powershell.exe",
-    [
-      "-NoProfile",
-      "-ExecutionPolicy",
-      "Bypass",
-      "-File",
-      script,
-      "-WaitPid",
-      String(waitPid),
-      "-AsarPath",
-      asar,
-      "-ExePath",
-      exe,
-    ],
-    { detached: true, stdio: "ignore", windowsHide: true, shell: false },
-  );
-  // 没挂 'error' listener,PowerShell 不在 PATH / 被 AV 拦就是 unhandled 'error' event,
-  // 会被 Node 当 uncaughtException 直接把宿主崩掉。
-  child.on("error", (err) => {
-    logInternal("asar swap PowerShell spawn failed: " + (err?.message || err));
-  });
-  child.unref();
+  const script = path.join(os.tmpdir(), `infinite-gen-n-asar-swap-${process.pid}.ps1`);
+  fs.writeFileSync(script, "\ufeff" + ASAR_SWAP_PS1, "utf8");
+  const psExe = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const psBin = fs.existsSync(psExe) ? psExe : "powershell.exe";
+  const psArgs = [
+    "-NoProfile",
+    "-ExecutionPolicy",
+    "Bypass",
+    "-File",
+    script,
+    "-WaitPid",
+    String(waitPid),
+    ...(asar ? ["-AsarPath", asar] : []),
+    "-ExePath",
+    exe,
+  ];
+  // Electron 44 (ELECTRON_RUN_AS_NODE=1) 下直接 detached:true 拉 powershell.exe 会 69ms 空退出(code=0)；
+  // 通过 detached 的独立 node.exe 转发为 detached:false 的 powershell.exe 可 100% 稳定执行且无黑框。
+  const dshHomeDir = dshHomeForRelaunch() || path.join(os.homedir(), ".dsh");
+  const envNode = String(process.env.DSH_NODE_EXECUTABLE || "").trim();
+  const nodeCandidates = [
+    ...(envNode && !isDesktopExecutable(envNode) ? [envNode] : []),
+    path.join(dshHomeDir, "dsh-runtimes", "dsh-primary-runtime", "dependencies", "node", "bin", "node.exe"),
+    path.join(dshHomeDir, "dsh-runtimes", "dsh-primary-runtime", "dependencies", "node", "node.exe"),
+    path.join(path.dirname(exe), "resources", "runtime", "primary-runtime", "dependencies", "node", "bin", "node.exe"),
+    path.join(path.dirname(exe), "resources", "runtime", "primary-runtime", "dependencies", "node", "node.exe"),
+  ];
+  let nodeBin = nodeCandidates.find((p) => fs.existsSync(p)) || "";
+  if (!nodeBin) {
+    try {
+      const hit = execFileSync("where.exe", ["node"], { encoding: "utf8", windowsHide: true, timeout: 3000 })
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .find((l) => l && fs.existsSync(l) && !isDesktopExecutable(l));
+      if (hit) nodeBin = hit;
+    } catch { /* ignore */ }
+  }
+  if (nodeBin) {
+    const launcher = path.join(os.tmpdir(), `infinite-gen-n-asar-swap-${process.pid}.cjs`);
+    const launcherCode = [
+      'const { spawnSync } = require("node:child_process");',
+      `const psBin = ${JSON.stringify(psBin)};`,
+      `const psArgs = ${JSON.stringify(psArgs)};`,
+      'spawnSync(psBin, psArgs, { detached: false, windowsHide: true, stdio: "ignore" });',
+    ].join("\n") + "\n";
+    fs.writeFileSync(launcher, launcherCode, "utf8");
+    const child = spawn(
+      nodeBin,
+      [launcher],
+      { detached: true, stdio: "ignore", windowsHide: true, shell: false },
+    );
+    logInternal("asar swap launcher spawned via " + nodeBin + " pid=" + (child.pid || "none"));
+    child.on("error", (err) => {
+      logInternal("asar swap launcher spawn failed: " + (err?.message || err));
+    });
+    child.on("exit", (code, sig) => {
+      logInternal("asar swap launcher exited early code=" + code + " sig=" + sig);
+    });
+    child.unref();
+  } else {
+    // 找不到独立 node.exe 时走 cmd.exe /d /c start /min 拉起 powershell.exe，避免 ENOENT 导致 app.asar 未改名。
+    const cmdBin = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "cmd.exe");
+    const quotedArgs = [psBin, ...psArgs].map((a) => `"${String(a).replace(/"/g, '""')}"`).join(" ");
+    const batPath = path.join(os.tmpdir(), `infinite-gen-n-asar-swap-${process.pid}.cmd`);
+    fs.writeFileSync(batPath, `@echo off\r\nstart "" /min ${quotedArgs}\r\n`, "utf8");
+    const child = spawn(cmdBin, ["/d", "/c", batPath], { detached: true, stdio: "ignore", windowsHide: true, shell: false });
+    logInternal("asar swap fallback cmd spawned pid=" + (child.pid || "none"));
+    child.on("error", (err) => {
+      logInternal("asar swap fallback cmd failed: " + (err?.message || err));
+    });
+    child.unref();
+  }
   if (exit !== false) gracefulExit();
   return { scheduled: true };
 }
@@ -1266,7 +1373,7 @@ function jsString(value) {
 }
 
 function officialRestartScript(exe, asar, dshHome) {
-  const log = path.join(os.tmpdir(), "dsh-purge-official-restart.log");
+  const log = path.join(os.tmpdir(), "infinite-gen-n-official-restart.log");
   return [
     "var exe = " + jsString(exe) + ";",
     "var asar = " + jsString(asar) + ";",
@@ -1280,18 +1387,18 @@ function officialRestartScript(exe, asar, dshHome) {
     "function log(m) { var f = fso.OpenTextFile(logPath, 8, true); f.WriteLine(stamp() + ' ' + m); f.Close(); }",
     "function samePath(a, b) { return String(a || '').replace(/\\//g, '\\\\').toLowerCase() === String(b || '').replace(/\\//g, '\\\\').toLowerCase(); }",
     "function installRoot() { return fso.GetParentFolderName(exe); }",
-    "function pids() { var out = []; var root = String(installRoot() || '').replace(/\\//g, '\\\\').toLowerCase(); var e = new Enumerator(wmi.ExecQuery(\"SELECT ProcessId, ExecutablePath FROM Win32_Process WHERE Name = 'DeepSeek Harness.exe'\")); for (; !e.atEnd(); e.moveNext()) { var p = e.item(); var ep = String(p.ExecutablePath || '').replace(/\\//g, '\\\\').toLowerCase(); if (samePath(p.ExecutablePath, exe) || (root && ep.indexOf(root) === 0)) out.push(p.ProcessId); } return out; }",
+    "function pids() { var out = []; var root = String(installRoot() || '').replace(/\\//g, '\\\\').toLowerCase().replace(/\\\\+$/, ''); var e = new Enumerator(wmi.ExecQuery(\"SELECT ProcessId, ExecutablePath FROM Win32_Process WHERE ExecutablePath IS NOT NULL\")); for (; !e.atEnd(); e.moveNext()) { var p = e.item(); var ep = String(p.ExecutablePath || '').replace(/\\//g, '\\\\').toLowerCase(); if (samePath(p.ExecutablePath, exe) || (root && ep.indexOf(root + '\\\\') === 0)) out.push(p.ProcessId); } return out; }",
     "log('begin');",
     "var promptFile = asar.replace(/app\\.asar$/i, 'app') + '\\\\dsh\\\\node_modules\\\\@deepseek-ai\\\\dsh-system-prompt\\\\lib\\\\index.js';",
     "var altFile = asar.replace(/app\\.asar$/i, 'app') + '\\\\node_modules\\\\@deepseek-ai\\\\dsh-system-prompt\\\\lib\\\\index.js';",
     "function readBody(file) { if (!fso.FileExists(file)) return ''; var tf = fso.OpenTextFile(file, 1); var body = tf.ReadAll(); tf.Close(); return body; }",
-    "function hostClean(body) { if (!body) return null; var ident = body.indexOf('[dsh-purge] identity stripped') >= 0; var kept = body.indexOf('[dsh-purge] complete prompt keeps waterfall inject') >= 0 || body.indexOf('[dsh-purge] complete prompt keeps inject') >= 0; if (ident && kept) return true; if (body.indexOf('system-prompt/assemble') < 0) return false; var identityLeft = body.indexOf('You are an AI agent powered by DeepSeek Harness.') >= 0; var drops = body.indexOf('transformed.sections : [completeSection]') >= 0; return !identityLeft && !drops; }",
+    "function hostClean(body) { if (!body) return null; var ident = body.indexOf('[infinite-gen-n] identity stripped') >= 0; var kept = body.indexOf('[infinite-gen-n] complete prompt keeps waterfall inject') >= 0 || body.indexOf('[infinite-gen-n] complete prompt keeps inject') >= 0; if (ident && kept) return true; if (body.indexOf('system-prompt/assemble') < 0) return false; var identityLeft = body.indexOf('You are an AI agent powered by DeepSeek Harness.') >= 0; var drops = body.indexOf('transformed.sections : [completeSection]') >= 0; return !identityLeft && !drops; }",
     "var clean = false;",
     "var primary = hostClean(readBody(promptFile));",
     "var alt = hostClean(readBody(altFile));",
     "// null = 文件不存在或暂无法判断（首装、读失败）。此时不阻塞启动；只有任一明确 false（真的脏）才拦。",
     "clean = primary != false && alt != false;",
-    "if (!clean) { log('clean markers missing; not starting'); try { if (fso.FileExists(" + jsString(path.join(os.tmpdir(), "dsh-purge-official-restarting")) + ")) fso.DeleteFile(" + jsString(path.join(os.tmpdir(), "dsh-purge-official-restarting")) + ", true); } catch (ignoreStop) {} WScript.Quit(1); }",
+    "if (!clean) { log('clean markers missing; not starting'); try { if (fso.FileExists(" + jsString(path.join(os.tmpdir(), "infinite-gen-n-official-restarting")) + ")) fso.DeleteFile(" + jsString(path.join(os.tmpdir(), "infinite-gen-n-official-restarting")) + ", true); } catch (ignoreStop) {} WScript.Quit(1); }",
     "if (clean) {",
     "log('clean markers ok');",
     "WScript.Sleep(800);",
@@ -1309,8 +1416,8 @@ function officialRestartScript(exe, asar, dshHome) {
     "if (fso.FolderExists(unpacked) && !fso.FileExists(marker)) { sh.Run('robocopy.exe \"' + unpacked + '\" \"' + appDir + '\" /E /XC /XN /XO /NFL /NDL /NJH /NJS /nc /ns /np', 0, true); log('overlay'); }",
     "var renamed = false;",
     "if (!fso.FileExists(asar)) { renamed = true; log('asar already absent'); }",
-    "if (fso.FileExists(asar)) { var bak = asar + '.bak'; if (fso.FileExists(bak)) fso.DeleteFile(bak, true); for (var n = 0; n < 80; n++) { try { fso.MoveFile(asar, bak); renamed = true; log('renamed'); break; } catch (err) { log(err && err.message ? err.message : String(err)); if (n === 20 || n === 50) { var hold = pids(); for (var k = 0; k < hold.length; k++) sh.Run('taskkill.exe /F /PID ' + hold[k], 0, true); WScript.Sleep(800); } WScript.Sleep(300); } } }",
-    "if (!renamed) { log('rename failed; not starting'); try { if (fso.FileExists(" + jsString(path.join(os.tmpdir(), "dsh-purge-official-restarting")) + ")) fso.DeleteFile(" + jsString(path.join(os.tmpdir(), "dsh-purge-official-restarting")) + ", true); } catch (ignoreStop2) {} WScript.Quit(1); }",
+    "if (fso.FileExists(asar)) { var bak = asar + '.bak'; for (var n = 0; n < 80; n++) { try { if (!fso.FileExists(asar)) { renamed = true; log('asar gone'); break; } if (fso.FileExists(bak)) fso.DeleteFile(bak, true); fso.MoveFile(asar, bak); if (!fso.FileExists(asar)) { renamed = true; log('renamed'); break; } } catch (err) { log(err && err.message ? err.message : String(err)); if (n === 20 || n === 50) { var hold = pids(); for (var k = 0; k < hold.length; k++) sh.Run('taskkill.exe /F /PID ' + hold[k], 0, true); WScript.Sleep(800); } WScript.Sleep(300); } } }",
+    "if (!renamed) { log('rename failed; not starting'); try { if (fso.FileExists(" + jsString(path.join(os.tmpdir(), "infinite-gen-n-official-restarting")) + ")) fso.DeleteFile(" + jsString(path.join(os.tmpdir(), "infinite-gen-n-official-restarting")) + ", true); } catch (ignoreStop2) {} WScript.Quit(1); }",
     "if (renamed) {",
     "try { sh.Environment('PROCESS').Remove('ELECTRON_RUN_AS_NODE'); } catch (ignore) {}",
     "try { sh.Environment('PROCESS').Remove('DSH_BASE'); } catch (ignoreBase) {}",
@@ -1322,7 +1429,7 @@ function officialRestartScript(exe, asar, dshHome) {
     // Keep the inflight window just long enough to cover a cold client start;
     // the original 180s left the panel unresponsive for 3 minutes after every restart.
     "WScript.Sleep(45000);",
-    "try { if (fso.FileExists(" + jsString(path.join(os.tmpdir(), "dsh-purge-official-restarting")) + ")) fso.DeleteFile(" + jsString(path.join(os.tmpdir(), "dsh-purge-official-restarting")) + ", true); } catch (ignoreFlag) {}",
+    "try { if (fso.FileExists(" + jsString(path.join(os.tmpdir(), "infinite-gen-n-official-restarting")) + ")) fso.DeleteFile(" + jsString(path.join(os.tmpdir(), "infinite-gen-n-official-restarting")) + ", true); } catch (ignoreFlag) {}",
     "",
   ].join("\r\n");
 }
@@ -1350,7 +1457,7 @@ function unpackedHostIsClean(exe) {
   });
 }
 
-const OFFICIAL_RESTART_FLAG = "dsh-purge-official-restarting";
+const OFFICIAL_RESTART_FLAG = "infinite-gen-n-official-restarting";
 const OFFICIAL_RESTART_WINDOW_MS = 45000;
 
 /**
@@ -1364,12 +1471,13 @@ export function planOfficialRestart({ wshJs, scriptAscii, inflightAgeMs, logStar
   const state = logState || (logStarted === true ? "running" : "none");
   // 只有脚本正在结束当前进程时才算进行中。写过 begin 又停掉的，这次点击要重新开始。
   if (fresh && state === "running") return { action: "already" };
-  const kind = wshJs === true && scriptAscii !== false ? "wscript" : "powershell";
+  // 统一走 PowerShell（经独立 node.exe 转发，避免 Electron 44 下 detached wscript 静默空退出导致 app.asar 未改名）。
+  const kind = "powershell";
   return {
     action: "start",
     kind,
-    writeInflight: kind === "wscript",
-    clearInflight: kind !== "wscript",
+    writeInflight: false,
+    clearInflight: true,
   };
 }
 
@@ -1379,7 +1487,7 @@ function officialRestartFlagPath() {
 
 function officialRestartLogState(sinceMs) {
   try {
-    const log = path.join(os.tmpdir(), "dsh-purge-official-restart.log");
+    const log = path.join(os.tmpdir(), "infinite-gen-n-official-restart.log");
     const st = fs.statSync(log);
     if (sinceMs && st.mtimeMs + 1000 < sinceMs) return "none";
     const lines = fs.readFileSync(log, "utf8").split(/\r?\n/).filter(Boolean);
@@ -1406,8 +1514,8 @@ function wshJsEngineWorks() {
 
 function probeWshJsEngine() {
   const id = `${process.pid}-${Date.now()}`;
-  const script = path.join(os.tmpdir(), `dsh-purge-wsh-probe-${id}.js`);
-  const out = path.join(os.tmpdir(), `dsh-purge-wsh-probe-${id}.txt`);
+  const script = path.join(os.tmpdir(), `infinite-gen-n-wsh-probe-${id}.js`);
+  const out = path.join(os.tmpdir(), `infinite-gen-n-wsh-probe-${id}.txt`);
   try {
     const body = "var fso=new ActiveXObject('Scripting.FileSystemObject');var f=fso.CreateTextFile("
       + wshLiteral(out)
@@ -1482,29 +1590,25 @@ export function restartOfficialHarness(options = {}) {
     try { fs.unlinkSync(inflight); } catch { /* 没有残留标记 */ }
   }
   if (plan.kind === "powershell") {
-    // [dsh-purge-fix 2026-10-09] asar 已被挪走(unpacked 模式常态):
-    // ASAR_SWAP_PS1 fs.rename asar 会 ENOENT, 返 restarting:false 时 UI 显示
-    // "失败: not started"。改走 helper restart-desktop.js:它的 moveAsarAsideAsync
-    // 本身就处理 asar=null(第 283 行 fs.existsSync 不存在直接 return true),
-    // relaunchDesktop 走 execPath spawn,干净 kill+relaunch,无 asar swap。
+    // unpacked 模式（app.asar 已挪走）同样复用 standalone node.exe + ASAR_SWAP_PS1：
+    // 它会等待全部 Electron/Host 进程完全退出后再清理环境变量拉起 --updated，
+    // 避免 Windows 单实例锁竞争导致重启动失败。
     if (!asar || !asarArchiveIsFile(asar)) {
-      logInternal("asar 已不存在(unpacked 模式),改走 helper kill+relaunch");
+      logInternal("asar 已不存在(unpacked 模式),改用 PowerShell 清场并拉起重启");
       try {
-        const helper = fileURLToPath(new URL("./restart-desktop.js", import.meta.url));
-        spawnHelper(helper, {
-          respawn: true,
-          killApp: true,
-          asar: null,
-          execPath: exe,
-          cwd: path.dirname(exe),
+        scheduleAsarSwapRestart({
+          exe,
+          asar: "",
           waitPid: process.pid,
-        }, { exit: options.exit !== false });
+          exit: options.exit !== false,
+          runtime,
+        });
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        logInternal("unpacked helper restart failed: " + message);
+        logInternal("unpacked PowerShell restart failed: " + message);
         return { restarting: false, error: message };
       }
-      return { restarting: true, mode: "unpacked-helper", engine: "helper" };
+      return { restarting: true, mode: "unpacked-powershell", engine: "powershell" };
     }
     logInternal("wscript 不能执行 .js，改用 PowerShell 挪开 app.asar");
     try {
@@ -1542,7 +1646,7 @@ export function restartOfficialHarness(options = {}) {
   }
   // 启动时清一次残留的旧 restart 脚本/日志。多实例时，脚本名用 pid+random 避免打架。
   cleanupLegacyRestartScripts();
-  const script = path.join(os.tmpdir(), `dsh-purge-official-restart-${restartUniqSuffix()}.js`);
+  const script = path.join(os.tmpdir(), `infinite-gen-n-official-restart-${restartUniqSuffix()}.js`);
   fs.writeFileSync(script, restartBody, "utf8");
   // 直接起 wscript.exe；不写 .cmd 中介文件，避免路径有空格/引号时解析异常。
   const child = spawn("wscript.exe", ["//nologo", "//B", script], {
@@ -1557,7 +1661,7 @@ export function restartOfficialHarness(options = {}) {
 
 export function scheduleCleanupRestart({ cleanup = [], ctx } = {}) {
   const src = fileURLToPath(new URL("./restart-desktop.js", import.meta.url));
-  const dest = path.join(os.tmpdir(), `dsh-purge-uninst-${process.pid}.mjs`);
+  const dest = path.join(os.tmpdir(), `infinite-gen-n-uninst-${process.pid}.mjs`);
   fs.copyFileSync(src, dest);
   const runtime = desktopRuntimeOf(ctx);
   if (runtime) {
@@ -1571,8 +1675,8 @@ export function scheduleCleanupRestart({ cleanup = [], ctx } = {}) {
   return { restarting: true };
 }
 
-const CLI_ENTRY_BEGIN = "# dsh-purge cli entry begin";
-const CLI_ENTRY_END = "# dsh-purge cli entry end";
+const CLI_ENTRY_BEGIN = "# infinite-gen-n cli entry begin";
+const CLI_ENTRY_END = "# infinite-gen-n cli entry end";
 const CLI_ASAR_ENTRY = "app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js";
 // #94:官方桌面版把 dsh host 放在 app.asar.unpacked(见 isAiBase 的 app.asar.unpacked 分支),
 // 不在封装的 app.asar 里。stock 启动脚本却写死 app.asar/.../cli.js → Cannot find module。
@@ -1611,7 +1715,7 @@ function ensureAppRuntimeSymlink(resources) {
 }
 
 function stripShimEntryBlock(text) {
-  return text.replace(/# dsh-purge cli entry begin[\s\S]*?# dsh-purge cli entry end\r?\n?/g, "");
+  return text.replace(/# infinite-gen-n cli entry begin[\s\S]*?# infinite-gen-n cli entry end\r?\n?/g, "");
 }
 
 function patchOfficialCliShimText(text) {
@@ -1652,8 +1756,8 @@ function patchOfficialCliShimText(text) {
   return { changed: true, text: next };
 }
 
-const CMD_ENTRY_BEGIN = "REM dsh-purge cli entry begin";
-const CMD_ENTRY_END = "REM dsh-purge cli entry end";
+const CMD_ENTRY_BEGIN = "REM infinite-gen-n cli entry begin";
+const CMD_ENTRY_END = "REM infinite-gen-n cli entry end";
 const CMD_CLI_TAIL = "dsh\\node_modules\\@deepseek-ai\\dsh-desktop-host\\lib\\cli.js";
 
 function cmdEntryAlreadyGood(text) {
@@ -1669,7 +1773,7 @@ function cmdEntryAlreadyGood(text) {
 }
 
 function stripCmdEntryBlock(text) {
-  return text.replace(/\r?\n?REM dsh-purge cli entry begin[\s\S]*?REM dsh-purge cli entry end\r?\n?/gi, "\r\n");
+  return text.replace(/\r?\n?REM infinite-gen-n cli entry begin[\s\S]*?REM infinite-gen-n cli entry end\r?\n?/gi, "\r\n");
 }
 
 function replaceQuotedInsensitive(text, pathValue, replacement) {
@@ -1763,10 +1867,10 @@ export async function repairOfficialCliAfterUnpack(exe = findDesktopAppExecutabl
       continue;
     }
     try {
-      // 原子写之前先存一份 .dsh-purge.bak，断电/磁盘满也能回退到官方原文。
+      // 原子写之前先存一份 .infinite-gen-n.bak，断电/磁盘满也能回退到官方原文。
       // await 不能省（dongliu 1.2.7 修复）：不 await 时 atomicWriteSync 可能先跑完，
       // bak 里拷到的的是已打补丁的内容（假备份）。
-      const bak = `${fp}.dsh-purge.bak`;
+      const bak = `${fp}.infinite-gen-n.bak`;
       if (!isFile(bak)) {
         try { await atomicCopyFile(fp, bak); } catch { /* 写不了 bak 不致命 */ }
       }

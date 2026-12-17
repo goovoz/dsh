@@ -1,0 +1,41 @@
+name: Sync upstream (guarded)
+
+on:
+  schedule:
+    # Hourly, off the top of the hour to reduce scheduler delay.
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream-main
+  cancel-in-progress: false
+
+jobs:
+  sync-upstream:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout fork main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Configure git identity
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+
+      - name: Safely merge new upstream commits
+        env:
+          UPSTREAM_REPO: Minglink/dsh-infinite-gen-n
+          UPSTREAM_BRANCH: main
+          SYNC_BRANCH: main
+          MIN_RETAIN_PERCENT: '60'
+          MAX_DELETE_PERCENT: '30'
+          MIN_BYTES_PERCENT: '50'
+        run: bash .github/scripts/sync-upstream.sh

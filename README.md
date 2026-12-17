@@ -73,7 +73,7 @@ vendored 目录需要重新拷贝或转成 submodule。
 
 | 插件 | 说明 |
 |---|---|
-| `dsh-infinite-gen-n` | 破甲插件（无限N代），v1.1.0，vendored 快照；**上游 2026-11-16 已改为推广页、代码移除**，本仓库不再同步（见 `plugins/dsh-infinite-gen-n/PROVENANCE.md`） |
+| `dsh-infinite-gen-n` | 破甲插件（无限N代），v2.9.0，vendored 快照；上游来源 [goovoz/dsh-infinite-gen-n](https://github.com/goovoz/dsh-infinite-gen-n)，每周自动同步，上游不可用时保留本地快照 |
 | `qinglong-cli` | 青龙面板客户端（本仓库自维护） |
 
 `dsh-armor-gen5` **已退役**：源码保留在 `plugins/dsh-armor-gen5/`，但不在默认清单里，
@@ -134,7 +134,7 @@ patches/0001-armor-gen5-preset-selfcheck.patch
 冲突则构建失败——不会悄悄产出半成品镜像。插件版本升级后若补丁打不上，按提示重新生成：
 
 ```bash
-diff -u plugins/<plugin>/<file> <改好的文件> > patches/0002-<plugin>-<说明>.patch
+diff -u plugins/<plugin>/<file> <改好的文件> > patches/<NNNN>-<plugin>-<说明>.patch
 ```
 
 ## 目录结构
@@ -263,7 +263,7 @@ docker restart dsh-web
 | 容器启动即退出，exit 64 | `PUBLIC_HOST` 是空/占位 `192.168.1.1`/回环 → 按日志里的候选地址填 |
 | bash 工具报 `SANDBOX_UNAVAILABLE` | 少了 `cap_add: SYS_ADMIN` 或 `apparmor=unconfined`；或宿主 `kernel.apparmor_restrict_unprivileged_userns=1` |
 | 插件没生效 | `docker logs dsh-web | grep plugins`；`enabled.txt` 是否列了该目录 |
-| 补丁冲突导致构建失败 | 插件升级了，按提示重新生成 `patches/0002-*.patch` |
+| 补丁冲突导致构建失败 | 插件升级了，按提示重新生成 `patches/<NNNN>-*.patch` |
 | 模型 401 | 在设置里重填 API Key，或把 `~/.dsh/.credentials.yaml` 放进 `data/dsh/` |
 
 ## 安全与边界
@@ -300,21 +300,10 @@ CI（`.github/workflows/build.yml`）用 `docker/setup-qemu-action` + `docker/se
 
 MIT（见 `LICENSE`）。DSH 本体、第三方插件各自遵循其原始许可；`plugins/` 下的插件保留原作者版权。
 
-## 破甲补丁与 dsh 版本适配（0.2.2-rc.3）
+## 破甲补丁与 dsh 版本适配（0.3.0-rc.3）
 
-插件把 rc.3 的补丁定义放在独立模块 `plugins/dsh-infinite-gen-n/lib/host-patch/rc3.js`，由 `core.js` 构造补丁表后合并（import + 一个循环，不改引擎）。
+`dsh-infinite-gen-n` v2.9.0 的补丁表与 DSH 0.2.x/0.3.x 兼容适配都合在 `plugins/dsh-infinite-gen-n/lib/host-patch/core.js` 里（旧版单独的 `rc3.js` 已随上游合并移除）。具体补丁数量与命中情况以插件状态接口或容器启动日志为准。
 
-```
-lib/host-patch/core.js   # 补丁引擎 + 补丁表
-lib/host-patch/rc3.js    # rc.3 的 pattern/replace 与目标文件映射
-```
+容器里由 `entrypoint.sh` 在启动前调用 `scripts/armor-boot-apply.mjs`，把补丁幂等应用到镜像的全局 `@deepseek-ai/dsh`。
 
-当前 web/Linux 实测：**applied 68 / skipped 2 / na 11 / missing 1（共 82）**。
-
-| 情况 | 说明 |
-| --- | --- |
-| 56/77 REWIND_* | 目标是官方压缩后的 client.js（704KB/26 行），锚点已不存在，需重建前端 |
-| 32/53 | rc.3 品牌名改为 DeepSeekRuntime，已合并为一条（32 一步到位，53 仅标记） |
-| 17/60/74 | 已生效；74 由上游 rc.3 自行实现（assemble 已在 pre-step 之前） |
-
-**dsh 升级时**：只改 rc3.js（或新增 rc4.js + 一行 import），不必动 340KB 的 core.js。
+**dsh 升级时**：先升级 `package.json#dshVersion` 重建镜像，观察启动日志和 `/genn/armor` 状态；补丁 pattern 不适配时随 `goovoz/dsh-infinite-gen-n` 上游更新同步修复，不在 `goovoz/dsh` 里另抄一份 rc 适配模块。

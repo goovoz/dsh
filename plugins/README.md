@@ -35,18 +35,20 @@ qinglong-cli           # 青龙面板客户端
 
 ## 上游同步（vendored）
 
+`dsh-infinite-gen-n` 的 `mode=vendor` 来源为 goovoz fork：`https://github.com/goovoz/dsh-infinite-gen-n`，由 `scripts/sync-vendored-plugins.sh` 定期同步；原 `Minglink` 上游已改为推广页，不再作为来源。
+
 插件以**源码快照**形式入库（不是 submodule），来源与策略写在 `plugins/upstreams.tsv`：
 
 ```
 # name	upstream	ref	mode	note
-dsh-infinite-gen-n	https://github.com/Minglink/dsh-infinite-gen-n	main	vendor	…
+dsh-infinite-gen-n	https://github.com/goovoz/dsh-infinite-gen-n	main	vendor	…
 dsh-armor-gen5	…	master	offline	上游不可达且已被 gen-n 取代
 ```
 
 | mode | 行为 |
 |---|---|
 | `vendor` | 每周一 05:00 UTC（或手动）由 `scripts/sync-vendored-plugins.sh` 拉上游 tar 包比对，有变化就覆盖并提交，然后自动派发一次构建；上游缺少 `package.json`/`index.js`（代码被移除）时**拒绝覆盖**，保留本地快照 |
-| `offline` | 永不自动同步，只保留本地快照（`dsh-infinite-gen-n` 现在就是：上游已改为推广页、代码移除，见该目录 `PROVENANCE.md`） |
+| `offline` | 永不自动同步，只保留本地快照（如已退役的 `dsh-armor-gen5`、本仓库自维护的 `qinglong-cli`） |
 
 **上游删库/不可达时**：脚本以 HTTP 非 200 或解包失败判定，**保留当前快照、不删任何文件**，只打印
 `上游不可用（HTTP 404）→ 保留本地版本 x.y.z，不删代码` 并以 0 退出。仓库里永远留有最后可用版本。
@@ -58,7 +60,7 @@ dsh-armor-gen5	…	master	offline	上游不可达且已被 gen-n 取代
 `dsh plugin add` 之后，若插件目录里有可执行的 `dsh-install.sh`，容器启动时会执行它（环境变量 `PROFILE_DIR` / `PLUGIN_DIR`）。
 `dsh-infinite-gen-n` 的钩子做三件事（都是幂等的）：
 
-1. **补全安装副本**：上游 `package.json#files` 漏了 `lib/`，而 `index.js` 需要 `lib/host-patch/core.js`，pnpm 的 `file:` 安装会按 `files` 过滤 → 钩子把完整源码再覆盖一次；
+1. **补全安装副本**：把镜像里的插件完整源码覆盖到 profile 的安装副本（幂等；`package.json#files` 曾漏过 `lib/`，这样也避免 pnpm 的 `file:` 安装按 `files` 过滤或缓存陈旧导致缺文件）；
 2. **补 preset 依赖**：`preset-rows.js` 引用的 `@deepseek-ai/*` 若在 profile 解析不到，会用 `resolve-extras.mjs` 按 dsh 版本补装；
 3. **过滤不可用 preset 行**：补装后仍解析不到的行（例如 `dsh-tool-office` 只有 `0.2.2-rc.2/rc.3`，宿主是 `rc.1`）会被删掉——否则注册 preset 时报 `BROKEN … never started`，整个破甲预设不可选。
 

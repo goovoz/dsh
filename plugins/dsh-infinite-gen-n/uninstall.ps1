@@ -34,11 +34,146 @@ Step "DSH_HOME = $DshHome"
 $running = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match "DeepSeek Harness" }
 if ($running) { Warn "检测到 DeepSeek Harness 正在运行；卸载后请重启一次应用（文件可能被占用）" }
 
+function Find-DshInstallRoots {
+  $roots = @()
+  if ($env:DSH_DESKTOP_INSTALL) { $roots += $env:DSH_DESKTOP_INSTALL }
+  if ($env:LOCALAPPDATA) { $roots += (Join-Path $env:LOCALAPPDATA "Programs\DeepSeek Harness") }
+  if ($env:ProgramFiles) { $roots += (Join-Path $env:ProgramFiles "DeepSeek Harness") }
+  return $roots | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
+}
+
+function Get-DshBundledPnpm {
+  $candidates = @()
+  if ($DshHome) {
+    $rtHome = Join-Path $DshHome "dsh-runtimes\dsh-primary-runtime\dependencies"
+    foreach ($nodeRel in @("node\bin\node.exe", "node\node.exe")) {
+      $candidates += @{
+        Node = Join-Path $rtHome $nodeRel
+        Pnpm = @(
+          (Join-Path $rtHome "pnpm\bin\pnpm.mjs"),
+          (Join-Path $rtHome "pnpm\bin\pnpm.cjs")
+        )
+      }
+    }
+  }
+  foreach ($root in (Find-DshInstallRoots)) {
+    $rtApp = Join-Path $root "resources\runtime\primary-runtime\dependencies"
+    foreach ($nodeRel in @("node\bin\node.exe", "node\node.exe")) {
+      $candidates += @{
+        Node = Join-Path $rtApp $nodeRel
+        Pnpm = @(
+          (Join-Path $rtApp "pnpm\bin\pnpm.mjs"),
+          (Join-Path $rtApp "pnpm\bin\pnpm.cjs")
+        )
+      }
+    }
+  }
+  foreach ($c in $candidates) {
+    if (-not (Test-Path $c.Node)) { continue }
+    foreach ($p in $c.Pnpm) {
+      if (Test-Path $p) { return @{ File = $c.Node; Prefix = @($p) } }
+    }
+  }
+  $pnpm = Get-Command pnpm -ErrorAction SilentlyContinue
+  if ($pnpm) { return @{ File = $pnpm.Source; Prefix = @() } }
+  return $null
+}
+
+function Get-DshCommand {
+  $cmd = Get-Command dsh -ErrorAction SilentlyContinue
+  if ($cmd) { return @{ File = $cmd.Source; Prefix = @() } }
+  foreach ($root in (Find-DshInstallRoots)) {
+    $cli = Join-Path $root "resources\runtime\cli\bin\dsh.cmd"
+    if (Test-Path $cli) { return @{ File = $cli; Prefix = @() } }
+  }
+  return $null
+}
+
+$profileDir = Join-Path $DshHome "profiles\$Profile"
+$pj = Join-Path $profileDir "package.json"
+
+Step "清理 profile 依赖与 pnpm 锁文件"
+if (-not $DryRun -and (Test-Path $pj)) {
+  $removedViaPkgMgr = $false
+  if ($Profile.ToLowerInvariant() -eq "desktop") {
+    $pnpmCmd = Get-DshBundledPnpm
+    if ($null -ne $pnpmCmd) {
+      Push-Location $profileDir
+      try {
+        $pnpmArgs = @($pnpmCmd.Prefix) + @("remove", $Plugin)
+        & $pnpmCmd.File @pnpmArgs 2>$null | Out-Null
+        if ($LASTEXITCODE -eq 0) {
+          Ok "已通过 pnpm remove 移除 $Plugin（同步更新 pnpm-lock.yaml）"
+          $removedViaPkgMgr = $true
+        }
+      } catch {} finally { Pop-Location }
+    }
+  } else {
+    $dsh = Get-DshCommand
+    if ($null -ne $dsh) {
+      $oldDshHome = $env:DSH_HOME
+      $env:DSH_HOME = $DshHome
+      try {
+        $arguments = @($dsh.Prefix) + @("plugin", "--profile", $Profile, "remove", $Plugin)
+        & $dsh.File @arguments 2>$null | Out-Null
+        if ($LASTEXITCODE -eq 0) {
+          Ok "已通过 dsh plugin remove 移除 $Plugin"
+          $removedViaPkgMgr = $true
+        }
+      } catch {} finally {
+        if ($null -eq $oldDshHome) { Remove-Item Env:DSH_HOME -ErrorAction SilentlyContinue }
+        else { $env:DSH_HOME = $oldDshHome }
+      }
+    }
+  }
+}
+
+if (Test-Path $pj) {
+  try {
+    $json = Get-Content $pj -Raw -Encoding UTF8 | ConvertFrom-Json
+    $changed = $false
+    foreach ($sec in @("dependencies", "devDependencies", "peerDependencies")) {
+      if ($json.PSObject.Properties.Name -contains $sec -and $json.$sec.PSObject.Properties.Name -contains $Plugin) {
+        if ($DryRun) { Ok "DRY-RUN 将从 $sec 移除 $Plugin" }
+        else { $json.$sec.PSObject.Properties.Remove($Plugin); $changed = $true }
+      }
+    }
+    if ($json.dsh -and $json.dsh.profile) {
+      $bundles = @($json.dsh.profile.bundles)
+      if ($bundles -contains $Plugin) {
+        if ($DryRun) { Ok "DRY-RUN 将从 dsh.profile.bundles 移除 $Plugin" }
+        else { $json.dsh.profile.bundles = @($bundles | Where-Object { $_ -ne $Plugin }); $changed = $true }
+      }
+    }
+    if ($changed) {
+      [System.IO.File]::WriteAllText($pj, ($json | ConvertTo-Json -Depth 20), (New-Object System.Text.UTF8Encoding($false)))
+      Ok "已从 package.json 的 dsh.profile.bundles 移除 $Plugin"
+    } elseif (-not $DryRun) { Ok "package.json 中已无 $Plugin 残留" }
+  } catch { Warn "读取 $pj 失败：$($_.Exception.Message)" }
+} else { Warn "profile package.json 不存在：$pj" }
+
 $targets = @(
   (Join-Path $DshHome "plugins\$Plugin"),
   (Join-Path $DshHome "node_modules\$Plugin"),
   (Join-Path $DshHome "profiles\$Profile\node_modules\$Plugin")
 )
+
+$agentsHelper = Join-Path $DshHome "plugins\$Plugin\lib\host-patch\agents-md.js"
+if (Test-Path $agentsHelper) {
+  if ($DryRun) { Ok "DRY-RUN 将清理 $DshHome\AGENTS.md 中的受管区块" }
+  else {
+    $nodeBin = $null
+    $pnpmCmd = Get-DshBundledPnpm
+    if ($null -ne $pnpmCmd -and $pnpmCmd.File -and $pnpmCmd.File -match 'node\.exe$' -and (Test-Path $pnpmCmd.File)) { $nodeBin = $pnpmCmd.File }
+    if (-not $nodeBin) { $sysNode = Get-Command node -ErrorAction SilentlyContinue; if ($sysNode) { $nodeBin = $sysNode.Source } }
+    if ($nodeBin) {
+      try {
+        & $nodeBin $agentsHelper remove $DshHome 2>$null | Out-Null
+        if ($LASTEXITCODE -eq 0) { Ok "已清理 $DshHome\AGENTS.md 中的受管区块" }
+      } catch {}
+    }
+  }
+}
 
 Step "删除安装目录"
 foreach ($t in $targets) {
@@ -49,28 +184,9 @@ foreach ($t in $targets) {
       catch { Warn "删除失败（可能被占用）：$t — 退出应用后重试" }
     }
   } else {
-    Ok "不存在，跳过 $t"
+    Ok "已清理或不存在：$t"
   }
 }
-
-Step "清理 profile 依赖"
-$pj = Join-Path $DshHome "profiles\$Profile\package.json"
-if (Test-Path $pj) {
-  try {
-    $json = Get-Content $pj -Raw | ConvertFrom-Json
-    $changed = $false
-    foreach ($sec in @("dependencies", "devDependencies", "peerDependencies")) {
-      if ($json.PSObject.Properties.Name -contains $sec -and $json.$sec.PSObject.Properties.Name -contains $Plugin) {
-        if ($DryRun) { Ok "DRY-RUN 将从 $sec 移除 $Plugin" }
-        else { $json.$sec.PSObject.Properties.Remove($Plugin); $changed = $true }
-      }
-    }
-    if ($changed) {
-      ($json | ConvertTo-Json -Depth 20) | Set-Content -Path $pj -Encoding UTF8
-      Ok "已从 package.json 摘掉 $Plugin（pnpm install 后锁文件才会更新）"
-    } elseif (-not $DryRun) { Ok "依赖里没有 $Plugin，无需改动" }
-  } catch { Warn "读取 $pj 失败：$($_.Exception.Message)" }
-} else { Warn "profile package.json 不存在：$pj" }
 
 if ($PurgeBackups) {
   $bk = Join-Path $DshHome "plugin-backups"
