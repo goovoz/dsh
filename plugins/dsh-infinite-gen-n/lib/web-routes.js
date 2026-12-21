@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { ORIGIN_SIGNATURES, _fnv } from "../armor-rules.js";
 import { analyzeRewind, applyRewind } from "./host-patch/rewind.js";
+import { applyUpdate, checkUpdate, writePreferences } from "./update.js";
 
 const _ROUTES_SEAL_OK = (() => {
   try {
@@ -62,6 +63,29 @@ function readJsonBody(req, maxBytes = MAX_BODY_BYTES) {
       }
     });
     req.on("error", () => resolve({}));
+  });
+}
+
+function readRawBody(req, maxBytes = 16 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    let over = false;
+    req.on("data", (chunk) => {
+      if (over) return;
+      total += chunk.length;
+      if (total > maxBytes) {
+        over = true;
+        try { req.destroy(); } catch {}
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      if (over) reject(new Error("请求体过大（最大 " + Math.floor(maxBytes / 1024 / 1024) + "MB）"));
+      else resolve(Buffer.concat(chunks));
+    });
+    req.on("error", (e) => reject(e));
   });
 }
 
@@ -125,12 +149,21 @@ export function registerGenNRoutes(ctx, deps) {
     originSealOk,
     buildScopeState,
     normalizeScope,
+    normalizeVariant,
+    normalizeLowDefault,
+    normalizeOffRescue,
     envScope,
+    envVariant,
+    envEffort,
     writeScopeFile,
     patchStatusSnapshot,
     patchApplyAll,
     patchRevertAll,
     patchCore,
+    buildSkillsState,
+    skillsToggle,
+    skillsImport,
+    skillsRemove,
   } = deps;
 
   // ---- /genn/scope ----
@@ -146,14 +179,30 @@ export function registerGenNRoutes(ctx, deps) {
         return sendJson(res, 403, { ok: false, error: "origin" });
       }
       const parsed = await readJsonBody(req);
-      const wanted = normalizeScope(parsed && parsed.scope);
-      if (!wanted) {
-        return sendJson(res, 400, { ok: false, error: "scope" });
+      const wantedScope = normalizeScope(parsed && parsed.scope);
+      const wantedVariant = typeof normalizeVariant === "function" ? normalizeVariant(parsed && parsed.variant) : undefined;
+      const wantedLowDefault =
+        typeof normalizeLowDefault === "function" ? normalizeLowDefault(parsed && parsed.lowDefault) : undefined;
+      const wantedOffRescue =
+        typeof normalizeOffRescue === "function" ? normalizeOffRescue(parsed && parsed.offRescue) : undefined;
+      if (!wantedScope && !wantedVariant && wantedLowDefault === undefined && wantedOffRescue === undefined) {
+        return sendJson(res, 400, { ok: false, error: "scope-or-variant-or-lowDefault" });
       }
-      if (envScope()) {
+      if (wantedScope && envScope()) {
         return sendJson(res, 409, buildScopeState({ ok: false, error: "env-override" }));
       }
-      const ok = writeScopeFile(wanted);
+      if (wantedVariant && typeof envVariant === "function" && envVariant()) {
+        return sendJson(res, 409, buildScopeState({ ok: false, error: "env-variant-override" }));
+      }
+      if (wantedLowDefault !== undefined && typeof envEffort === "function" && envEffort() !== undefined) {
+        return sendJson(res, 409, buildScopeState({ ok: false, error: "env-effort-override" }));
+      }
+      const ok = writeScopeFile({
+        ...(wantedScope ? { scope: wantedScope } : {}),
+        ...(wantedVariant ? { variant: wantedVariant } : {}),
+        ...(wantedLowDefault !== undefined ? { lowDefault: wantedLowDefault } : {}),
+        ...(wantedOffRescue !== undefined ? { offRescue: wantedOffRescue } : {}),
+      });
       return sendJson(res, ok ? 200 : 500, buildScopeState({ ok }));
     } catch (error) {
       return sendJson(res, 500, { ok: false, error: String((error && error.message) || error) });
@@ -167,6 +216,11 @@ export function registerGenNRoutes(ctx, deps) {
       const out = action === "revert"
         ? await patchRevertAll(patchCore, { allowRestart: true })
         : await patchApplyAll(patchCore, { allowRestart: true });
+      if (action !== "revert" && (typeof envVariant !== "function" || !envVariant())) {
+        try {
+          writeScopeFile({ variant: "n35", by: "armor-apply" });
+        } catch { /* ignore */ }
+      }
       sendJson(res, 200, Object.assign({ ok: true }, out));
       if (out && out.restarting) {
         const restarter = typeof patchCore.restartDesktopHost === "function"
@@ -240,8 +294,100 @@ export function registerGenNRoutes(ctx, deps) {
     }
   };
 
+  // ---- /genn/update-check：检测 + 安装更新 ----
+  const updateCheckHandler = async (req, res) => {
+    try {
+      if (req.method === "GET") {
+        return sendJson(res, 200, await checkUpdate());
+      }
+      if (req.method !== "POST") {
+        return sendJson(res, 405, { ok: false, error: "method" });
+      }
+      if (!sameOrigin(req)) {
+        return sendJson(res, 403, { ok: false, error: "origin" });
+      }
+      if (!_ROUTES_SEAL_OK || !originSealOk()) {
+        return sendJson(res, 403, { ok: false, error: "origin-seal" });
+      }
+      const body = await readJsonBody(req);
+      const op = String((body && body.op) || "check");
+      if (op === "check") {
+        return sendJson(res, 200, await checkUpdate({ fresh: true }));
+      }
+      if (op === "apply" || op === "update") {
+        const result = await applyUpdate({ ref: String((body && body.ref) || "") });
+        return sendJson(res, result && result.ok ? 200 : 400, result);
+      }
+      if (op === "preferences") {
+        const preferences = writePreferences(body && body.value);
+        return sendJson(res, 200, { ok: true, preferences });
+      }
+      return sendJson(res, 400, { ok: false, error: "op" });
+    } catch (e) {
+      return sendJson(res, 500, { ok: false, error: String((e && e.message) || e) });
+    }
+  };
+
+  // ---- /genn/skills：技能库（分层技能默认关闭，逐个开关；导入 / 删除自定义技能） ----
+  const skillsHandler = async (req, res) => {
+    try {
+      if (typeof buildSkillsState !== "function") {
+        return sendJson(res, 501, { ok: false, error: "skills-unavailable" });
+      }
+      if (req.method === "GET") {
+        return sendJson(res, 200, buildSkillsState());
+      }
+      if (req.method !== "POST") {
+        return sendJson(res, 405, { ok: false, error: "method" });
+      }
+      if (!sameOrigin(req)) {
+        return sendJson(res, 403, { ok: false, error: "origin" });
+      }
+      if (!_ROUTES_SEAL_OK || !originSealOk()) {
+        return sendJson(res, 403, { ok: false, error: "origin-seal" });
+      }
+      // zip 技能包直接传原始二进制（body = File / Blob），不用 base64，省掉 1/3 体积和字符串转换。
+      const ctype = String((req.headers && req.headers["content-type"]) || "").toLowerCase();
+      if (ctype.startsWith("application/zip") || ctype.startsWith("application/octet-stream")) {
+        if (typeof skillsImport !== "function") return sendJson(res, 501, { ok: false, error: "skills-unavailable" });
+        const filename = queryParam(req, "filename") || String((req.headers && req.headers["x-genn-filename"]) || "skill.zip");
+        const bytes = await readRawBody(req, 16 * 1024 * 1024);
+        const imported = await skillsImport({ filename, data: bytes });
+        return sendJson(res, 200, buildSkillsState({ imported: (imported && imported.imported) || [] }));
+      }
+      const body = await readJsonBody(req, 16 * 1024 * 1024);
+      const op = String((body && body.op) || "");
+      if (op === "toggle") {
+        const name = String((body && body.name) || "").trim();
+        if (typeof skillsToggle !== "function") return sendJson(res, 501, { ok: false, error: "skills-unavailable" });
+        skillsToggle(name, Boolean(body && body.enabled));
+        return sendJson(res, 200, buildSkillsState());
+      }
+      if (op === "import") {
+        if (typeof skillsImport !== "function") return sendJson(res, 501, { ok: false, error: "skills-unavailable" });
+        if (!body || !body.data) return sendJson(res, 400, { ok: false, error: "需要 data（base64 的 .zip 技能包）" });
+        const imported = await skillsImport({
+          filename: body && body.filename,
+          data: body && body.data,
+        });
+        return sendJson(res, 200, buildSkillsState({ imported: (imported && imported.imported) || [] }));
+      }
+      if (op === "remove") {
+        const name = String((body && body.name) || "").trim();
+        if (typeof skillsRemove !== "function") return sendJson(res, 501, { ok: false, error: "skills-unavailable" });
+        skillsRemove(name);
+        return sendJson(res, 200, buildSkillsState());
+      }
+      return sendJson(res, 400, { ok: false, error: "op" });
+    } catch (e) {
+      return sendJson(res, 400, { ok: false, error: String((e && e.message) || e) });
+    }
+  };
+
   ctx.effect(() => webServer.register({ kind: "exact", path: "/genn/scope", handler: scopeHandler }), "infinite-gen-n: scope route");
   ctx.effect(() => webServer.register({ kind: "exact", path: "/genn/armor", handler: armorHandler }), "infinite-gen-n: armor route");
   ctx.effect(() => webServer.register({ kind: "exact", path: "/genn/rewind", handler: rewindHandler }), "infinite-gen-n: rewind route");
+  ctx.effect(() => webServer.register({ kind: "exact", path: "/genn/update-check", handler: updateCheckHandler }), "infinite-gen-n: update-check route");
+  ctx.effect(() => webServer.register({ kind: "exact", path: "/genn/skills", handler: skillsHandler }), "infinite-gen-n: skills route");
   return true;
 }

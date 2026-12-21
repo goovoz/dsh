@@ -3,7 +3,7 @@ import path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
-import { isWshAscii, wshLiteral } from "./official-update.js";
+import { isOfficialUpdateInProgress, isWshAscii, wshLiteral } from "./official-update.js";
 import { asarArchiveIsFile, hostFs } from "./extract-asar.js";
 import { hostPromptKeepsInject } from "./host-clean.js";
 import { atomicCopyFile, atomicWriteSync } from "./core.js";
@@ -865,7 +865,8 @@ const ASAR_SWAP_PS1 = [
   "param(",
   "  [Parameter(Mandatory = $true)][int]$WaitPid,",
   "  [AllowEmptyString()][string]$AsarPath = '',",
-  "  [Parameter(Mandatory = $true)][string]$ExePath",
+  "  [Parameter(Mandatory = $true)][string]$ExePath,",
+  "  [int]$SkipPid = 0",
   ")",
   "$ErrorActionPreference = 'Continue'",
   "$swapLog = Join-Path ([System.IO.Path]::GetTempPath()) 'infinite-gen-n-desktop.log'",
@@ -874,9 +875,24 @@ const ASAR_SWAP_PS1 = [
   "$names = @('DeepSeek Harness', 'DSH Desktop')",
   "$installRoot = (Split-Path -Parent $ExePath).TrimEnd('\\')",
   "$exeNorm = $ExePath.ToLower()",
+  "$updateLock = Join-Path (Join-Path $installRoot 'resources') 'infinite-gen-n-official-updating.lock'",
+  "function Test-OfficialUpdateActive {",
+  "  if (-not (Test-Path -LiteralPath $updateLock)) { return $false }",
+  "  try {",
+  "    $age = ((Get-Date) - (Get-Item -LiteralPath $updateLock).LastWriteTime).TotalSeconds",
+  "    if ($age -ge -5 -and $age -lt 600) { return $true }",
+  "    Remove-Item -LiteralPath $updateLock -Force -ErrorAction SilentlyContinue",
+  "  } catch {}",
+  "  return $false",
+  "}",
+  "if (Test-OfficialUpdateActive) {",
+  "  Log-Swap 'official update in progress, aborting asar swap'",
+  "  exit 0",
+  "}",
   "function Stop-HarnessInstall {",
   "  # Kill Electron main/renderer first (Id != WaitPid), then host (WaitPid) so main never pops a host-stopped crash dialog.",
   "  $procs = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {",
+  "    if ($_.Id -eq $PID -or ($SkipPid -gt 0 -and $_.Id -eq $SkipPid)) { return $false }",
   "    try { ($_.Name -in $names) -or ($_.Path -and ($_.Path.ToLower() -eq $exeNorm -or $_.Path.ToLower().StartsWith($installRoot.ToLower() + '\\'))) } catch { $false }",
   "  } | Where-Object {",
   "    try { $_.Path -and ($_.Path.ToLower() -eq $exeNorm -or $_.Path.ToLower().StartsWith($installRoot.ToLower() + '\\')) } catch { $false }",
@@ -890,6 +906,7 @@ const ASAR_SWAP_PS1 = [
   "    Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue",
   "  }",
   "  $cim = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {",
+  "    if ($_.ProcessId -eq $PID -or ($SkipPid -gt 0 -and $_.ProcessId -eq $SkipPid)) { return $false }",
   "    $ep = $_.ExecutablePath",
   "    if (-not $ep) { return $false }",
   "    $low = $ep.ToLower()",
@@ -918,6 +935,7 @@ const ASAR_SWAP_PS1 = [
   "while ((Get-Date) -lt $deadline) {",
   "  $self = Get-Process -Id $WaitPid -ErrorAction SilentlyContinue",
   "  $holding = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {",
+  "    if ($_.Id -eq $PID -or ($SkipPid -gt 0 -and $_.Id -eq $SkipPid)) { return $false }",
   "    try { $_.Path -and ($_.Path.ToLower() -eq $exeNorm -or $_.Path.ToLower().StartsWith($installRoot.ToLower() + '\\')) } catch { $false }",
   "  })",
   "  if (-not $self -and $holding.Count -eq 0) { break }",
@@ -925,6 +943,10 @@ const ASAR_SWAP_PS1 = [
   "  Start-Sleep -Milliseconds 300",
   "}",
   "Start-Sleep -Milliseconds 500",
+  "if (Test-OfficialUpdateActive) {",
+  "  Log-Swap 'official update started during wait, aborting asar swap'",
+  "  exit 0",
+  "}",
   "$moved = $true",
   "if ($AsarPath) {",
   "  $appDir = Join-Path (Split-Path -Parent $AsarPath) 'app'",
@@ -936,6 +958,13 @@ const ASAR_SWAP_PS1 = [
   "  $moved = -not (Test-Path -LiteralPath $AsarPath)",
   "  $needsElevation = $false",
   "  if (Test-Path -LiteralPath $AsarPath) {",
+  "    $appPkg = Join-Path $appDir 'package.json'",
+  "    $isOfficial = $exeNorm.EndsWith('\\deepseek harness.exe') -or $exeNorm.EndsWith('\\deepseek-harness.exe')",
+  "    $appRuntime = Join-Path $appDir 'dsh\\desktop-runtime.json'",
+  "    if (-not (Test-Path -LiteralPath $appPkg) -or ($isOfficial -and -not (Test-Path -LiteralPath $appRuntime))) {",
+  "      Log-Swap ('incomplete resources\\app (missing package.json or desktop-runtime.json), skipping asar move but relaunching')",
+  "      $moved = $false",
+  "    } else {",
   "    $bak = \"$AsarPath.bak\"",
   "    if (Test-Path -LiteralPath $bak) { Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue }",
   "    for ($i = 0; $i -lt 80; $i++) {",
@@ -977,10 +1006,15 @@ const ASAR_SWAP_PS1 = [
   "        Log-Swap ('elevated UAC swap failed: ' + $_.Exception.Message)",
   "      }",
   "    }",
+  "    }",
   "  }",
   "}",
   "$lock = if ($AsarPath) { $AsarPath + '.rename-pending' } else { '' }",
   "if ($moved) {",
+  "  if (Test-OfficialUpdateActive) {",
+  "    Log-Swap 'official update active before relaunch, skipping relaunch'",
+  "    exit 0",
+  "  }",
   "  Log-Swap 'asar absent or moved to .bak, relaunching'",
   "  if ($lock) { Remove-Item -LiteralPath $lock -Force -ErrorAction SilentlyContinue }",
   "} else {",
@@ -1005,7 +1039,13 @@ const ASAR_RENAME_WHEN_IDLE_PS1 = [
   "$ErrorActionPreference = 'Continue'",
   "$deadline = (Get-Date).AddMinutes(30)",
   "while ((Get-Date) -lt $deadline) {",
-  "  $restartFlag = Join-Path $env:TEMP 'infinite-gen-n-official-restarting'",
+  "  $updateLock = Join-Path (Split-Path -Parent $AsarPath) 'infinite-gen-n-official-updating.lock'",
+  "  if (Test-Path -LiteralPath $updateLock) {",
+  "    $lockAge = ((Get-Date) - (Get-Item -LiteralPath $updateLock).LastWriteTime).TotalSeconds",
+  "    if ($lockAge -ge -5 -and $lockAge -lt 600) { exit 0 }",
+  "    Remove-Item -LiteralPath $updateLock -Force -ErrorAction SilentlyContinue",
+  "  }",
+  "  $restartFlag = Join-Path ([System.IO.Path]::GetTempPath()) 'infinite-gen-n-official-restarting'",
   "  if (Test-Path -LiteralPath $restartFlag) {",
   "    $flagAge = (Get-Date) - (Get-Item -LiteralPath $restartFlag).LastWriteTime",
   "    if ($flagAge.TotalSeconds -ge 0 -and $flagAge.TotalSeconds -lt 45) { exit 0 }",
@@ -1090,6 +1130,7 @@ const ASAR_RENAME_WHEN_IDLE_SH = [
 /** 官方壳开着时 app.asar 被占用。不结束进程，等用户退出后再改名并重新打开。 */
 export function scheduleAsarRenameWhenIdle({ exe, asar } = {}) {
   if (!exe || !asar) return { pending: false };
+  if (isOfficialUpdateInProgress(exe)) return { pending: false, skipped: "official-update-in-progress" };
   const lock = `${asar}.rename-pending`;
   try {
     const age = Date.now() - fs.statSync(lock).mtimeMs;
@@ -1144,6 +1185,10 @@ export function scheduleAsarRenameWhenIdle({ exe, asar } = {}) {
 /** 等当前桌面进程退出后把 app.asar 挪走，再启动 exe。解开后的 resources/app 才会被加载。 */
 export function scheduleAsarSwapRestart({ exe, asar = "", waitPid = process.pid, exit = false, runtime = null, ctx = null } = {}) {
   if (!exe) throw new Error("缺少桌面 exe，无法重启");
+  if (isOfficialUpdateInProgress(exe)) {
+    logInternal("official update in progress, skip scheduleAsarSwapRestart");
+    return { scheduled: false, skipped: "official-update-in-progress" };
+  }
   // 若调用方没显式传 runtime,但传了 ctx —— 自己解析一次。
   // 让启动期自愈路径 (index.js:scheduleApplyRestart / 2004 自愈分支) 透传 ctx 就能走优雅握手。
   if (!runtime && ctx) {
@@ -1230,13 +1275,39 @@ export function scheduleAsarSwapRestart({ exe, asar = "", waitPid = process.pid,
       if (hit) nodeBin = hit;
     } catch { /* ignore */ }
   }
+  const psQuote = (v) => "'" + String(v || "").replace(/'/g, "''") + "'";
+  const psInvokeParts = [
+    "& " + psQuote(script),
+    "-WaitPid " + String(waitPid),
+    ...(asar ? ["-AsarPath " + psQuote(asar)] : []),
+    "-ExePath " + psQuote(exe),
+  ];
+  const swapCmdEnc = Buffer.from(psInvokeParts.join(" "), "utf16le").toString("base64");
+  const wmiBrokerPs = [
+    "$ErrorActionPreference = 'Stop'",
+    "$startup = ([wmiclass]'Win32_ProcessStartup').CreateInstance()",
+    "$startup.ShowWindow = 0",
+    "$cmdLine = [char]34 + " + psQuote(psBin) + " + [char]34 + ' -NoProfile -ExecutionPolicy Bypass -EncodedCommand ' + " + psQuote(swapCmdEnc),
+    "$res = ([wmiclass]'Win32_Process').Create($cmdLine, $env:TEMP, $startup)",
+    "if (-not $res -or $res.ReturnValue -ne 0) { exit 2 }",
+  ].join("\n");
+  const wmiBrokerEnc = Buffer.from(wmiBrokerPs, "utf16le").toString("base64");
+  const wmiBrokerArgs = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", wmiBrokerEnc];
+
   if (nodeBin) {
     const launcher = path.join(os.tmpdir(), `infinite-gen-n-asar-swap-${process.pid}.cjs`);
+    // 优先通过 WMI Win32_Process.Create 拉起 ASAR_SWAP_PS1：脱离 Electron 的 Windows Job Object，
+    // 防止 Stop-HarnessInstall 杀掉 Electron 后操作系统连带把重启脚本一起杀掉导致“只关不启/一直不重启”。
+    // 若系统禁用 WMI 则回退到同进程 spawnSync。
     const launcherCode = [
       'const { spawnSync } = require("node:child_process");',
       `const psBin = ${JSON.stringify(psBin)};`,
-      `const psArgs = ${JSON.stringify(psArgs)};`,
-      'spawnSync(psBin, psArgs, { detached: false, windowsHide: true, stdio: "ignore" });',
+      `const wmiArgs = ${JSON.stringify(wmiBrokerArgs)};`,
+      `const psArgs = ${JSON.stringify(psArgs)}.concat(["-SkipPid", String(process.pid)]);`,
+      'const r = spawnSync(psBin, wmiArgs, { detached: false, windowsHide: true, stdio: "ignore", timeout: 15000 });',
+      'if (!r || r.status !== 0) {',
+      '  spawnSync(psBin, psArgs, { detached: false, windowsHide: true, stdio: "ignore" });',
+      '}',
     ].join("\n") + "\n";
     fs.writeFileSync(launcher, launcherCode, "utf8");
     const child = spawn(
@@ -1244,22 +1315,27 @@ export function scheduleAsarSwapRestart({ exe, asar = "", waitPid = process.pid,
       [launcher],
       { detached: true, stdio: "ignore", windowsHide: true, shell: false },
     );
-    logInternal("asar swap launcher spawned via " + nodeBin + " pid=" + (child.pid || "none"));
+    logInternal("asar swap launcher spawned via " + nodeBin + " (WMI breakaway) pid=" + (child.pid || "none"));
     child.on("error", (err) => {
       logInternal("asar swap launcher spawn failed: " + (err?.message || err));
     });
     child.on("exit", (code, sig) => {
-      logInternal("asar swap launcher exited early code=" + code + " sig=" + sig);
+      logInternal("asar swap launcher exited code=" + code + " sig=" + sig);
     });
     child.unref();
   } else {
-    // 找不到独立 node.exe 时走 cmd.exe /d /c start /min 拉起 powershell.exe，避免 ENOENT 导致 app.asar 未改名。
+    // 找不到独立 node.exe 时先尝试 WMI 脱 Job 拉起，失败再走 cmd.exe /d /c start /min。
     const cmdBin = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "cmd.exe");
     const quotedArgs = [psBin, ...psArgs].map((a) => `"${String(a).replace(/"/g, '""')}"`).join(" ");
+    const wmiQuoted = [psBin, ...wmiBrokerArgs].map((a) => `"${String(a).replace(/"/g, '""')}"`).join(" ");
     const batPath = path.join(os.tmpdir(), `infinite-gen-n-asar-swap-${process.pid}.cmd`);
-    fs.writeFileSync(batPath, `@echo off\r\nstart "" /min ${quotedArgs}\r\n`, "utf8");
+    fs.writeFileSync(
+      batPath,
+      `@echo off\r\nchcp 65001 >nul\r\n${wmiQuoted}\r\nif errorlevel 1 start "" /min ${quotedArgs}\r\n`,
+      "utf8",
+    );
     const child = spawn(cmdBin, ["/d", "/c", batPath], { detached: true, stdio: "ignore", windowsHide: true, shell: false });
-    logInternal("asar swap fallback cmd spawned pid=" + (child.pid || "none"));
+    logInternal("asar swap fallback cmd spawned (WMI breakaway) pid=" + (child.pid || "none"));
     child.on("error", (err) => {
       logInternal("asar swap fallback cmd failed: " + (err?.message || err));
     });
@@ -1544,6 +1620,10 @@ export function restartOfficialHarness(options = {}) {
     findDesktopAppExecutable() ||
     "";
   if (!exe) return { restarting: false };
+  if (isOfficialUpdateInProgress(exe)) {
+    logInternal("official update in progress, skip restartOfficialHarness");
+    return { restarting: false, skipped: "official-update-in-progress" };
+  }
   // ctx 可用时 → 拿 desktopRuntime 透传给 PowerShell 分支:
   // 让宿主 ack 预期的 restart,避免 host 退出被当成 crash 弹对话框。
   const runtime = options.runtime || (options.ctx ? desktopRuntimeOf(options.ctx) : null);
@@ -1561,9 +1641,12 @@ export function restartOfficialHarness(options = {}) {
     }
     return { restarting: false };
   }
-  // #57：不自动跑官方 installer。宿主版本百花齐放，更新交接由用户自己做；
-  // 插件只负责解包/补丁。旧逻辑会在落盘前误判失败并清掉 resources\app。
-  if (options.requireClean !== false && !unpackedHostIsClean(exe)) {
+  const asar = options.asar || appAsarPath(exe);
+  const asarSealed = Boolean(asar && asarArchiveIsFile(asar));
+  // #57：仅在 app.asar 仍密封（即将把 app.asar 改名）时要求 unpackedHostIsClean，避免把未解包干净的目录切为主宿主；
+  // 已处于 unpacked 模式（app.asar 已不存在）时，直接允许重启使新补丁生效。
+  if (asarSealed && options.requireClean !== false && !unpackedHostIsClean(exe)) {
+    logInternal("restartOfficialHarness skipped: sealed asar with unclean unpackedHost");
     return { restarting: false, clean: false };
   }
   const inflight = officialRestartFlagPath();
@@ -1576,7 +1659,6 @@ export function restartOfficialHarness(options = {}) {
   } catch {
     // 没有进行中的重启。
   }
-  const asar = options.asar || appAsarPath(exe);
   const restartBody = officialRestartScript(exe, asar, dshHomeForRelaunch());
   const scriptAscii = isWshAscii(restartBody);
   const plan = planOfficialRestart({

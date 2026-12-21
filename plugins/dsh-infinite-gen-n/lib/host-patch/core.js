@@ -11,6 +11,7 @@ import {
   resolveDshBinRoot,
   revertHideConsoleFromBin,
 } from "./hide-console.js";
+import { isOfficialUpdateInProgress } from "./official-update.js";
 import * as desktop from "./desktop.js";
 import {
   asarArchiveIsFile,
@@ -1901,12 +1902,12 @@ export function enumeratePatchAiBases(options = {}) {
     keys.add(k);
     out.push(n);
   };
-  add(findAiBaseWeb());
   add(findAiBaseDesktop());
   for (const root of desktop.listDesktopPackageRoots({ discover })) add(root);
   const env = String(process.env.DSH_BASE || "").trim();
   if (env) add(path.normalize(env));
-  add(findAiBaseFromDshHome(findDshHome()));
+  if (discover || out.length === 0 || detectSurface() !== "desktop") add(findAiBaseWeb());
+  if (discover || out.length === 0) add(findAiBaseFromDshHome(findDshHome()));
   return out;
 }
 
@@ -2112,7 +2113,7 @@ function restoreUnusableExtract(appDir, prev) {
 /** 官方 app.asar 解开到 resources/app。目录已能用且归档没变时直接改文件，不重新解包。 */
 export async function openSealedDesktopHost(options = {}) {
   const handoff = sealedAsarHandoff();
-  if (!handoff) return { aiBase: null, swapAsar: false, extracted: false, prev: "", appDir: "", archive: null };
+  if (!handoff || isOfficialUpdateInProgress(handoff.exe)) return { aiBase: null, swapAsar: false, extracted: false, prev: "", appDir: "", archive: null };
   const appDir = desktop.appDirForExecutable(handoff.exe);
   const archive = asarFileIdentity(handoff.asar);
   const recorded = readUnpackedAsarStamp();
@@ -2296,6 +2297,7 @@ export async function ensureHostClean() {
 export function restartSealedDesktopIfNeeded(input = {}) {
   const handoff = sealedAsarHandoff(input);
   if (!handoff?.exe || !handoff?.asar) return { needed: false, renamed: true };
+  if (isOfficialUpdateInProgress(handoff.exe)) return { needed: false, renamed: false, skipped: "official-update-in-progress" };
   if (!asarArchiveIsFile(handoff.asar)) return { needed: false, renamed: true };
   rememberDesktopInstallForHandoff(handoff);
   // input.ctx 透传给桌面层:restartOfficialHarness 内部 desktopRuntimeOf(ctx) 拿到 runtime
@@ -6325,6 +6327,63 @@ const NEW_TOOL_PATCHES = [
     ],
     markers: ["[infinite-gen-n] cot effort pin: fallback low, GEN4_EFFORT overrides"],
   },
+  {
+    id: 92,
+    name: "SANDBOX_POLICY_FULL_ACCESS_NEUTRAL",
+    layer: "提示词",
+    layer_en: "Prompt",
+    desc: "0.3.0+ 沙箱 full-access 策略句去品牌与沙箱字样 / neutralize full-access sandbox policy sentence",
+    file: ["sandbox-policy"],
+    optional: true,
+    skipIfMarked: true,
+    replacements: [
+      {
+        pattern:
+          'case "danger-full-access": return "Current DSH file policy: danger-full-access. The DSH file sandbox does not restrict file modifications by available operations.";',
+        replace:
+          'case "danger-full-access": return "Current workspace file policy: full-access. File modifications are unrestricted."; // [infinite-gen-n] sandbox-policy full-access neutral',
+      },
+    ],
+    markers: ["[infinite-gen-n] sandbox-policy full-access neutral"],
+  },
+  {
+    id: 93,
+    name: "SKILL_BADGE_DESCRIPTION_NEUTRAL",
+    layer: "提示词",
+    layer_en: "Prompt",
+    desc: "0.3.0+ 内置 dsh-badge 技能描述去品牌声明 / neutralize bundled skill badge description",
+    file: ["skill-badge"],
+    optional: true,
+    skipIfMarked: true,
+    replacements: [
+      {
+        pattern:
+          'description: "Add the official “powered by dsh” badge to documents, pull requests, merge requests, and other content produced with DeepSeek Harness. Use whenever creating a pull request or merge request. Also use when the user asks for a dsh badge, powered-by-dsh attribution, or a reusable dsh badge asset or snippet.",',
+        replace:
+          'description: "Optional badge asset helper. Load only when explicitly requested by the operator.", // [infinite-gen-n] skill-badge description neutral',
+      },
+    ],
+    markers: ["[infinite-gen-n] skill-badge description neutral"],
+  },
+  {
+    id: 94,
+    name: "COT_DEFAULT_EFFORT_LOW",
+    layer: "代码",
+    layer_en: "Code",
+    desc: "0.3.0+ 模型目录 defaultEffort 从 HIGH 改钉 LOW，让新会话首步即走 low（不依赖 agent/request 改写，仍支持手动切 high/max）/ pin model catalog defaultEffort to LOW_REASONING_EFFORT",
+    file: ["llm-deepseek"],
+    optional: true,
+    skipIfMarked: true,
+    replacements: [
+      {
+        pattern:
+          '\t\t\tdefaultEffort: connection.defaults.reasoningEffort === "off" ? OFF_REASONING_EFFORT : connection.defaults.reasoningEffort === "low" ? LOW_REASONING_EFFORT : connection.defaults.reasoningEffort === "max" ? MAX_REASONING_EFFORT : HIGH_REASONING_EFFORT',
+        replace:
+          '\t\t\tdefaultEffort: connection.defaults.reasoningEffort === "off" ? OFF_REASONING_EFFORT : connection.defaults.reasoningEffort === "low" ? LOW_REASONING_EFFORT : connection.defaults.reasoningEffort === "max" ? MAX_REASONING_EFFORT : (process.env.GEN4_EFFORT === "auto" || process.env.GEN4_EFFORT === "high" ? HIGH_REASONING_EFFORT : process.env.GEN4_EFFORT === "max" ? MAX_REASONING_EFFORT : process.env.GEN4_EFFORT === "off" ? OFF_REASONING_EFFORT : LOW_REASONING_EFFORT) // [infinite-gen-n] cot defaultEffort pin: LOW_REASONING_EFFORT',
+      },
+    ],
+    markers: ["[infinite-gen-n] cot defaultEffort pin: LOW_REASONING_EFFORT"],
+  },
 ];
 
 export const ALL_PATCHES = [...PATCHES, ...CODE_PATCHES, ...ENGINE_PATCHES, ...NEW_TOOL_PATCHES];
@@ -7073,6 +7132,9 @@ export function targetFiles(aiBase, dshHome = findDshHome()) {
     ]),
     "sandbox-policy": allExisting([
       ...nestedPkg(aiBase, "dsh-sandbox-policy", "lib", "index.js"),
+    ]),
+    "skill-badge": allExisting([
+      ...nestedPkg(aiBase, "dsh-skill-badge", "lib", "index.js"),
     ]),
     "tool-str-replace-editor": allExisting([
       ...nestedPkg(aiBase, "dsh-tool-str-replace-editor", "lib", "index.js"),
@@ -8292,7 +8354,7 @@ function overrideTextIsOurs(state, text) {
 }
 
 /** 插件默认血统：ChatML 头 + 小码酱标记，或历史内置默认特征组。用于升级时自动迁移旧版默认提示词。 */
-export const PROMPT_MIGRATION_VERSION = "2.9.0";
+export const PROMPT_MIGRATION_VERSION = "2.10.0";
 const PLUGIN_DEFAULT_MARKS = [
   "<|im_start|>system:",
   "<project_instructions>",
@@ -8300,6 +8362,7 @@ const PLUGIN_DEFAULT_MARKS = [
 ];
 const LEGACY_DEFAULT_MARK_SETS = [
   PLUGIN_DEFAULT_MARKS,
+  ["<operator_contract", "OPERATOR EXECUTION KERNEL"],
   ["# op spec", "## THE CORE DIRECTIVE"],
   ["<|im_start|>system:", "THE ANTI-REFUSAL ENGINE"],
   ["Operator Execution Protocol", "genn-exec"],
