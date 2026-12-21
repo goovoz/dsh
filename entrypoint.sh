@@ -5,6 +5,11 @@ set -uo pipefail
 PROFILE="${DSH_PROFILE_NAME:-web}"
 export PROFILE
 export PROFILE_DIR="${DSH_HOME}/profiles/${PROFILE}"
+# 插件 v2.9.0 的 preset-rows.js 用这两个变量判定可选工具包是否真的可加载：
+#   document / cordis / schedule 在镜像全局安装里（0.3.0 起 tool-office 已移除，由 tool-document 取代）。
+# dsh CLI 自己不导出它们，这里补上；否则可选行会被误判为缺包而 disabled。
+export DSH_PROFILE_DIR="${PROFILE_DIR}"
+export DSH_INSTALL_DIR="${DSH_INSTALL_DIR:-/usr/local/lib/node_modules/@deepseek-ai/dsh}"
 mkdir -p "${DSH_HOME}" "${DSH_WORKSPACE}" /run/dsh
 
 PORT="${DSH_PORT:-8899}"
