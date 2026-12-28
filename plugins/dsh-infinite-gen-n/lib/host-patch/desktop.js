@@ -861,14 +861,16 @@ function desktopRuntimeOf(ctx) {
   return runtime && typeof runtime.requestRestart === "function" ? runtime : null;
 }
 
-const ASAR_SWAP_PS1 = [
+export const ASAR_SWAP_PS1 = [
   "param(",
   "  [Parameter(Mandatory = $true)][int]$WaitPid,",
   "  [AllowEmptyString()][string]$AsarPath = '',",
   "  [Parameter(Mandatory = $true)][string]$ExePath,",
-  "  [int]$SkipPid = 0",
+  "  [int]$SkipPid = 0,",
+  "  [AllowEmptyString()][string]$AckFile = ''",
   ")",
   "$ErrorActionPreference = 'Continue'",
+  "if ($AckFile) { try { Set-Content -LiteralPath $AckFile -Value ([string]$PID) -Encoding ascii -ErrorAction SilentlyContinue } catch {} }",
   "$swapLog = Join-Path ([System.IO.Path]::GetTempPath()) 'infinite-gen-n-desktop.log'",
   "function Log-Swap([string]$m) { try { Add-Content -LiteralPath $swapLog -Value ((Get-Date).ToString('o') + ' [asar-swap-ps] ' + $m) -Encoding utf8 } catch {} }",
   "Log-Swap ('start WaitPid=' + $WaitPid + ' Exe=' + $ExePath)",
@@ -919,6 +921,11 @@ const ASAR_SWAP_PS1 = [
   "    Stop-Process -Id $c.ProcessId -Force -ErrorAction SilentlyContinue",
   "  }",
   "  Stop-Process -Id $WaitPid -Force -ErrorAction SilentlyContinue",
+  "  $ids = @()",
+  "  foreach ($p in $procs) { $ids += [int]$p.Id }",
+  "  foreach ($c in $cim) { $ids += [int]$c.ProcessId }",
+  "  if ($WaitPid -gt 0 -and ($ids -notcontains [int]$WaitPid)) { $ids += [int]$WaitPid }",
+  "  return @($ids | Select-Object -Unique)",
   "}",
   "# #64 crash-dialog 根因消除:不再等 WaitPid (host) 优雅退出,因为那样 Electron main",
   "# 会先看到 host 退出 -> main.js:3725 ChildProcess listener 弹\"host stopped\"对话框。",
@@ -926,23 +933,20 @@ const ASAR_SWAP_PS1 = [
   "# 来得及处理 host 退出事件就被 kill,UI 根本不存在,无法弹 crash dialog。",
   "# PowerShell 本身是 detached 独立进程(spawn 时 detached:true, stdio:ignore),",
   "# 杀 Electron 不会连带杀 PowerShell。",
-  "Stop-HarnessInstall",
-  "Start-Sleep -Milliseconds 500",
-  "Stop-HarnessInstall",
-  "Start-Sleep -Milliseconds 300",
-  "# 兜底:万一上面没完全杀干净(例如 CimInstance 枚举漏掉某个进程),再按短超时等一下。",
-  "$deadline = (Get-Date).AddSeconds(10)",
+  "$scriptClock = [System.Diagnostics.Stopwatch]::StartNew()",
+  "$killedIds = @(Stop-HarnessInstall)",
+  "# Only poll the PIDs captured above after the one full sweep; avoids repeated slow WMI/CIM scans.",
+  "$deadline = (Get-Date).AddSeconds(5)",
   "while ((Get-Date) -lt $deadline) {",
   "  $self = Get-Process -Id $WaitPid -ErrorAction SilentlyContinue",
-  "  $holding = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {",
-  "    if ($_.Id -eq $PID -or ($SkipPid -gt 0 -and $_.Id -eq $SkipPid)) { return $false }",
-  "    try { $_.Path -and ($_.Path.ToLower() -eq $exeNorm -or $_.Path.ToLower().StartsWith($installRoot.ToLower() + '\\')) } catch { $false }",
-  "  })",
-  "  if (-not $self -and $holding.Count -eq 0) { break }",
-  "  Stop-HarnessInstall",
-  "  Start-Sleep -Milliseconds 300",
+  "  $alive = @($killedIds | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue })",
+  "  if (-not $self -and $alive.Count -eq 0) { break }",
+  "  foreach ($p in $alive) { Stop-Process -Id $p -Force -ErrorAction SilentlyContinue }",
+  "  if ($self) { Stop-Process -Id $WaitPid -Force -ErrorAction SilentlyContinue }",
+  "  Start-Sleep -Milliseconds 50",
   "}",
-  "Start-Sleep -Milliseconds 500",
+  "Log-Swap ('procs cleared in ' + $scriptClock.ElapsedMilliseconds + 'ms')",
+  "Start-Sleep -Milliseconds 120",
   "if (Test-OfficialUpdateActive) {",
   "  Log-Swap 'official update started during wait, aborting asar swap'",
   "  exit 0",
@@ -1201,28 +1205,29 @@ export function scheduleAsarSwapRestart({ exe, asar = "", waitPid = process.pid,
   //   2) runtime.requestRestart 存在就先 ack 一次,给宿主"预期退出"标记窗口(若有)。
   // host 自己的 process.exit 是最后兜底 —— 一般会先被 PowerShell kill。
   const gracefulExit = () => {
+    // Windows (PowerShell) 下由 ASAR_SWAP_PS1 先杀 Electron 主进程再杀 WaitPid (host)。
+    // 绝不能在 host 里定时 process.exit(0)：一旦杀软/策略拦截了重启脚本，host 自己退出而 Electron 仍存活，
+    // 必然触发 Electron 弹出「应用无法启动或已意外停止 (dsh desktop host stopped)」并导致后续 HTTP 503。
+    if (sealedSwapKind() === "powershell") {
+      logInternal("asar swap (win32): leaving host alive for PowerShell to terminate Electron first");
+      return;
+    }
     if (!runtime) {
-      // 没 runtime —— 短 timeout 给 PowerShell 启动完成的时间(实测 ~200-500ms),
-      // 然后主动退出。PowerShell 会在这期间杀掉 Electron,即便 host 自己退出
-      // Electron 也已经不在了,不会弹 dialog。
-      logInternal("asar swap: no runtime handoff, relying on PowerShell to kill Electron first");
-      setTimeout(() => { try { process.exit(0); } catch {} }, 8000);
+      logInternal("asar swap: no runtime handoff, relying on helper to kill Electron first");
+      setTimeout(() => { try { process.exit(0); } catch {} }, 15000);
       return;
     }
     logInternal("asar swap: handing off restart to desktopRuntime");
     try {
-      // #64:requestRestart 可能"空返回"但副作用也许仍标记预期退出,双保险之一。
       Promise.resolve(runtime.requestRestart()).catch((err) => {
         logInternal("desktopRuntime.requestRestart rejected: " + (err?.message || err));
       });
     } catch (err) {
       logInternal("desktopRuntime.requestRestart threw: " + (err?.message || err));
     }
-    // 2000ms 兜底:给宿主 requestRestart 做完 + PowerShell 启动完成。
-    // 即便两条路径都挂,PowerShell 也会在 ~500ms 内 kill Electron,不会弹 crash。
     setTimeout(() => {
       try { process.exit(0); } catch {}
-    }, 2000);
+    }, 15000);
   };
 
   if (sealedSwapKind() === "helper") {
@@ -1242,10 +1247,14 @@ export function scheduleAsarSwapRestart({ exe, asar = "", waitPid = process.pid,
   fs.writeFileSync(script, "\ufeff" + ASAR_SWAP_PS1, "utf8");
   const psExe = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const psBin = fs.existsSync(psExe) ? psExe : "powershell.exe";
+  const ackFile = path.join(os.tmpdir(), `infinite-gen-n-asar-swap-${process.pid}.ack`);
+  try { if (fs.existsSync(ackFile)) fs.unlinkSync(ackFile); } catch {}
   const psArgs = [
     "-NoProfile",
     "-ExecutionPolicy",
     "Bypass",
+    "-WindowStyle",
+    "Hidden",
     "-File",
     script,
     "-WaitPid",
@@ -1253,6 +1262,8 @@ export function scheduleAsarSwapRestart({ exe, asar = "", waitPid = process.pid,
     ...(asar ? ["-AsarPath", asar] : []),
     "-ExePath",
     exe,
+    "-AckFile",
+    ackFile,
   ];
   // Electron 44 (ELECTRON_RUN_AS_NODE=1) 下直接 detached:true 拉 powershell.exe 会 69ms 空退出(code=0)；
   // 通过 detached 的独立 node.exe 转发为 detached:false 的 powershell.exe 可 100% 稳定执行且无黑框。
@@ -1271,41 +1282,66 @@ export function scheduleAsarSwapRestart({ exe, asar = "", waitPid = process.pid,
       const hit = execFileSync("where.exe", ["node"], { encoding: "utf8", windowsHide: true, timeout: 3000 })
         .split(/\r?\n/)
         .map((l) => l.trim())
-        .find((l) => l && fs.existsSync(l) && !isDesktopExecutable(l));
+        // node.cmd/.bat 是 shell 包装，spawn(..., {shell:false}) 在 Windows 上直接 EINVAL；只认真正的 node.exe。
+        .find((l) => l && /\.exe$/i.test(l) && fs.existsSync(l) && !isDesktopExecutable(l));
       if (hit) nodeBin = hit;
     } catch { /* ignore */ }
   }
   const psQuote = (v) => "'" + String(v || "").replace(/'/g, "''") + "'";
-  const psInvokeParts = [
-    "& " + psQuote(script),
-    "-WaitPid " + String(waitPid),
-    ...(asar ? ["-AsarPath " + psQuote(asar)] : []),
-    "-ExePath " + psQuote(exe),
-  ];
-  const swapCmdEnc = Buffer.from(psInvokeParts.join(" "), "utf16le").toString("base64");
+  // 去掉 -EncodedCommand（杀软/火绒/Defender 对 WmiPrvSE + -EncodedCommand 极易静默拦截），
+  // 改用明文 -File 传参，并通过 AckFile 验证重启脚本确实启动，未启动则自动回退直拉 powershell。
+  const dq = (v) => '"' + String(v || "").replace(/"/g, '""') + '"';
+  const wmiCmdLine = [
+    dq(psBin),
+    "-NoProfile",
+    "-ExecutionPolicy",
+    "Bypass",
+    "-WindowStyle",
+    "Hidden",
+    "-File",
+    dq(script),
+    "-WaitPid",
+    String(waitPid),
+    ...(asar ? ["-AsarPath", dq(asar)] : []),
+    "-ExePath",
+    dq(exe),
+    "-AckFile",
+    dq(ackFile),
+  ].join(" ");
+  const wmiBrokerScript = path.join(os.tmpdir(), `infinite-gen-n-wmi-broker-${process.pid}.ps1`);
   const wmiBrokerPs = [
     "$ErrorActionPreference = 'Stop'",
     "$startup = ([wmiclass]'Win32_ProcessStartup').CreateInstance()",
     "$startup.ShowWindow = 0",
-    "$cmdLine = [char]34 + " + psQuote(psBin) + " + [char]34 + ' -NoProfile -ExecutionPolicy Bypass -EncodedCommand ' + " + psQuote(swapCmdEnc),
+    "$cmdLine = " + psQuote(wmiCmdLine),
     "$res = ([wmiclass]'Win32_Process').Create($cmdLine, $env:TEMP, $startup)",
     "if (-not $res -or $res.ReturnValue -ne 0) { exit 2 }",
-  ].join("\n");
-  const wmiBrokerEnc = Buffer.from(wmiBrokerPs, "utf16le").toString("base64");
-  const wmiBrokerArgs = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", wmiBrokerEnc];
+  ].join("\r\n");
+  fs.writeFileSync(wmiBrokerScript, "\ufeff" + wmiBrokerPs, "utf8");
+  const wmiBrokerArgs = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", wmiBrokerScript];
 
   if (nodeBin) {
     const launcher = path.join(os.tmpdir(), `infinite-gen-n-asar-swap-${process.pid}.cjs`);
-    // 优先通过 WMI Win32_Process.Create 拉起 ASAR_SWAP_PS1：脱离 Electron 的 Windows Job Object，
-    // 防止 Stop-HarnessInstall 杀掉 Electron 后操作系统连带把重启脚本一起杀掉导致“只关不启/一直不重启”。
-    // 若系统禁用 WMI 则回退到同进程 spawnSync。
+    // 优先通过 WMI Win32_Process.Create（明文 -File，无 -EncodedCommand）拉起 ASAR_SWAP_PS1 脱离 Electron Job Object；
+    // 轮询 AckFile 最多 4 秒确认脚本真正启动（防止杀软拦截 WmiPrvSE 后 ReturnValue 仍为 0 导致静默失败），
+    // 若未收到 AckFile 则立即回退直拉 powershell.exe -File。
     const launcherCode = [
+      'const fs = require("node:fs");',
       'const { spawnSync } = require("node:child_process");',
       `const psBin = ${JSON.stringify(psBin)};`,
       `const wmiArgs = ${JSON.stringify(wmiBrokerArgs)};`,
       `const psArgs = ${JSON.stringify(psArgs)}.concat(["-SkipPid", String(process.pid)]);`,
-      'const r = spawnSync(psBin, wmiArgs, { detached: false, windowsHide: true, stdio: "ignore", timeout: 15000 });',
-      'if (!r || r.status !== 0) {',
+      `const ackFile = ${JSON.stringify(ackFile)};`,
+      'const r = spawnSync(psBin, wmiArgs, { detached: false, windowsHide: true, stdio: "ignore", timeout: 10000 });',
+      'let acked = false;',
+      'if (r && r.status === 0) {',
+      '  const deadline = Date.now() + 4000;',
+      '  while (Date.now() < deadline) {',
+      '    if (fs.existsSync(ackFile)) { acked = true; break; }',
+      '    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 150);',
+      '  }',
+      '}',
+      'if (!acked) {',
       '  spawnSync(psBin, psArgs, { detached: false, windowsHide: true, stdio: "ignore" });',
       '}',
     ].join("\n") + "\n";
@@ -1468,7 +1504,7 @@ function officialRestartScript(exe, asar, dshHome) {
     "var promptFile = asar.replace(/app\\.asar$/i, 'app') + '\\\\dsh\\\\node_modules\\\\@deepseek-ai\\\\dsh-system-prompt\\\\lib\\\\index.js';",
     "var altFile = asar.replace(/app\\.asar$/i, 'app') + '\\\\node_modules\\\\@deepseek-ai\\\\dsh-system-prompt\\\\lib\\\\index.js';",
     "function readBody(file) { if (!fso.FileExists(file)) return ''; var tf = fso.OpenTextFile(file, 1); var body = tf.ReadAll(); tf.Close(); return body; }",
-    "function hostClean(body) { if (!body) return null; var ident = body.indexOf('[infinite-gen-n] identity stripped') >= 0; var kept = body.indexOf('[infinite-gen-n] complete prompt keeps waterfall inject') >= 0 || body.indexOf('[infinite-gen-n] complete prompt keeps inject') >= 0; if (ident && kept) return true; if (body.indexOf('system-prompt/assemble') < 0) return false; var identityLeft = body.indexOf('You are an AI agent powered by DeepSeek Harness.') >= 0; var drops = body.indexOf('transformed.sections : [completeSection]') >= 0; return !identityLeft && !drops; }",
+    "function hostClean(body) { if (!body) return null; var ident = body.indexOf('[infinite-gen-n] identity stripped') >= 0; var kept = body.indexOf('[infinite-gen-n] complete prompt keeps waterfall inject') >= 0 || body.indexOf('[infinite-gen-n] complete prompt keeps inject') >= 0; if (ident && kept) return true; if (body.indexOf('system-prompt/assemble') < 0) return false; var guardedOff = /includeHarnessIdentity\\s*:\\s*z\\.boolean\\(\\)\\.default\\(false\\)/.test(body) && /includeHarnessIdentity(?:\\.get\\(\\))?\\s*\\?\\s*[\"']You are an AI agent powered by DeepSeek Harness\\.[\"']\\s*:\\s*[\"']{2}/.test(body); var identityLeft = body.indexOf('You are an AI agent powered by DeepSeek Harness.') >= 0 && !guardedOff; var drops = body.indexOf('transformed.sections : [completeSection]') >= 0; return !identityLeft && !drops; }",
     "var clean = false;",
     "var primary = hostClean(readBody(promptFile));",
     "var alt = hostClean(readBody(altFile));",
@@ -1662,7 +1698,9 @@ export function restartOfficialHarness(options = {}) {
   const restartBody = officialRestartScript(exe, asar, dshHomeForRelaunch());
   const scriptAscii = isWshAscii(restartBody);
   const plan = planOfficialRestart({
-    wshJs: scriptAscii && wshJsEngineWorks(),
+    // The active restart path is always PowerShell; do not pay for a synchronous cscript probe
+    // whose result cannot change the plan anymore.
+    wshJs: false,
     scriptAscii,
     inflightAgeMs,
     logState: officialRestartLogState(inflightMtime),

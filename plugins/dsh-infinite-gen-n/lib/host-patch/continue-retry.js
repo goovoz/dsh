@@ -128,7 +128,10 @@ export function makeContinueMessage(text) {
     role: "user",
     content: [{ type: "text", text: body }],
     source: {
-      kind: "infinite-gen-n",
+      // #41: V4 durable messages require a producer-owned source kind. Use the same
+      // namespaced producer id as the plugin's preheat/notice messages instead of the
+      // legacy unnamespaced "infinite-gen-n" pseudo-kind.
+      kind: "plugin:dsh-infinite-gen-n",
       form: "notice",
       summary: "continue",
     },
@@ -246,7 +249,7 @@ export function hasFreshHumanTurn(events) {
   return after.some((event) => {
     if (event?.type !== "user/message") return false;
     const kind = event.data?.source?.kind;
-    return kind !== "plugin" && kind !== "infinite-gen-n";
+    return kind !== "plugin" && kind !== "infinite-gen-n" && kind !== "plugin:dsh-infinite-gen-n";
   });
 }
 

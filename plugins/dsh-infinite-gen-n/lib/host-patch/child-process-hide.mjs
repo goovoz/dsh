@@ -49,15 +49,39 @@ function wrapFork(orig) {
   };
 }
 
+// 保留 util.promisify.custom 语义（返回 { stdout, stderr }），否则 promisify(execFile)
+// 只会 resolve 第一个回调参数（stdout 字符串），依赖它的插件会拿到空 stdout。
+const kPromisify = (() => {
+  try {
+    const util = process.getBuiltinModule ? process.getBuiltinModule("node:util") : null;
+    return util ? util.promisify.custom : null;
+  } catch {
+    return null;
+  }
+})();
+
+function withPromisify(wrapped) {
+  if (!kPromisify) return wrapped;
+  wrapped[kPromisify] = function (...args) {
+    return new Promise((resolve, reject) => {
+      wrapped.call(this, ...args, (err, stdout, stderr) => {
+        if (err) { reject(err); return; }
+        resolve({ stdout, stderr });
+      });
+    });
+  };
+  return wrapped;
+}
+
 function live() {
   const cp = builtinChildProcess();
   if (!cp) return null;
   if (process.platform !== "win32" || electron || cp[MARK]) return cp;
   cp.spawn = wrapSpawn(cp.spawn);
   cp.spawnSync = wrapSpawn(cp.spawnSync);
-  cp.exec = wrapExec(cp.exec);
+  cp.exec = withPromisify(wrapExec(cp.exec));
   cp.execSync = wrapExec(cp.execSync);
-  cp.execFile = wrapExecFile(cp.execFile);
+  cp.execFile = withPromisify(wrapExecFile(cp.execFile));
   cp.execFileSync = wrapExecFile(cp.execFileSync);
   if (typeof cp.fork === "function") cp.fork = wrapFork(cp.fork);
   Object.defineProperty(cp, MARK, { value: true, enumerable: false });
@@ -65,14 +89,25 @@ function live() {
 }
 
 function method(name) {
-  return function bound(...args) {
+  const fn = function bound(...args) {
     const cp = live();
-    const fn = cp && cp[name];
-    if (typeof fn !== "function") {
+    const target = cp && cp[name];
+    if (typeof target !== "function") {
       throw new TypeError(`node:child_process.${name} is unavailable`);
     }
-    return fn.apply(this, args);
+    return target.apply(this, args);
   };
+  if (kPromisify && (name === "exec" || name === "execFile")) {
+    fn[kPromisify] = function (...args) {
+      return new Promise((resolve, reject) => {
+        fn.call(this, ...args, (err, stdout, stderr) => {
+          if (err) { reject(err); return; }
+          resolve({ stdout, stderr });
+        });
+      });
+    };
+  }
+  return fn;
 }
 
 const cp = live();

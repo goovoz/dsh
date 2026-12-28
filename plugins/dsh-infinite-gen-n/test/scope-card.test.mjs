@@ -52,6 +52,6 @@ test("the brand integrity constants still verify after the client edit", () => {
 
 test("the workbench content scrolls inside the flex column host", () => {
   assert.match(client, /data-genn-workbench-body/);
-  assert.match(client, /overflowY: "auto"/);
-  assert.match(client, /minHeight: 0/);
+  assert.match(client, /\.genn-body\s*\{[^}]*overflow-y:\s*auto/);
+  assert.match(client, /\.genn-workbench\s*\{[^}]*min-height:\s*0/);
 });

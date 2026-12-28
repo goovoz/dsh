@@ -1,3 +1,122 @@
+# v3.1.9 — 提示词缓存稳定化、修复 #28/#41/#46、启动防变砖与界面体验升级
+
+- **合并 PR #50（`@wasd9191`）并顺手修正 `ASAR_SWAP_PS1` 重试强杀 PID 参数**：
+  - **提示词字节规范化（稳住前缀缓存）**：新增 `lib/prompt-canonical.js`，统一所有提示词与技能文本读取为无 BOM + LF；消除 Windows CRLF 打包导致的无意义「系统提示词更新」与未缓存 Token 损耗（零语义改动）。
+  - **修复 Issue #46**：`index.js` 中 T4 证据链确认语落盘 `role` 由非法 `"assistant"` 改为 `"user"`，解决会话重开报 `corrupt (message must have role "user")` 的损坏问题。
+  - **修复 Issue #41**：`lib/host-patch/continue-retry.js` 续跑消息 `source.kind` 统一为 `"plugin:dsh-infinite-gen-n"`，修复 `format v4 message requires a producer-owned source kind`。
+  - **修复 Issue #28（macOS `#47/#49/#57`）**：`lib/host-patch/core.js` 补全 `openai-responses-shared.js` 的 `instructionRole` 匹配规则，并扩展 `.pnpm` 与嵌套 `node_modules` 的 `pi-ai` 扫描路径。
+  - **启动防变砖三保险 + 独立救砖工具**：
+    - `core.js` 新增 `validateJavaScriptSyntax()`（`.mjs`/`.cjs` 双探针语法门禁），任一宿主 JS 文件补丁校验失败即**整批自动回滚**；多宿主按宿主隔离异常；
+    - `index.js` 与 `client.js` 入口 `apply()` 均增加 `fail-open` 兜底，插件自身异常绝不拖死 DSH 启动；
+    - 新增 `一键恢复DSH.bat` 与 `recover-dsh.ps1`，可在 DSH 无法启动时脱离宿主从 `app.asar.bak` 无损还原并保留会话与凭据。
+  - **Windows 重启加速**：移除废弃的同步 `cscript` 探测，`/genn/armor` 响应 `finish` 后立即交接重启；并修正 `ASAR_SWAP_PS1` 等待循环中 `$alive` PID 数组的 `Stop-Process -Id $p` 传参。
+  - **界面升级与「验证」页即时反馈**：工作台切换为宿主语义 Token + Apple HIG 风格 + 键盘无障碍支持；点击模式/范围/思考档/降 Off 按钮立即乐观更新选中态，不再干等 4 秒轮询（后端失败自动回滚）。
+- 版本号：`3.1.9`。
+
+---
+
+# v3.1.8 — 修复 Windows 官方更新 CWD 自锁（0.4.0-alpha.1 → alpha.2）并更新交流群
+
+- **合并 PR #48（`@wasd9191`）：彻底解除 Windows 官方更新接管的 CWD 自锁（WinError 32）并加固安装器选择**：
+  - `lib/host-patch/official-update.wscript`：在结束 DSH 进程与拉起官方安装器之前，先将 `wscript` 的 `CurrentDirectory` 切至用户 `TEMP` 目录（带路径安全校验与纯 ASCII 门禁），彻底解决 `0.4.0-alpha.1 → 0.4.0-alpha.2` 在清理全部进程后仍因安装目录被 CWD 占用而触发 `MoveFileExW` `WinError 32` 回滚的问题；对已安装用户无需重打宿主即在下一次官方更新生效。
+  - `lib/host-patch/core.js`：Patch `#45` 交接 `spawn("cmd.exe", ...)` 显式指定中性工作目录 `cwd: process.env.TEMP || "."`，并校验 `update-info.json` 的 `fileName`（禁止 `/`、`\`、`..`，必须以 `.exe` 结尾，异常时回退到缓存根目录 `installer.exe`）。
+  - 新增幂等迁移 Patch `#95`（`OFFICIAL_UPDATE_HANDOFF_NEUTRAL_CWD`），在老用户已打过 `#45` 的 `main.js` 上原地平滑升级文件名校验与中性 `cwd`，不重复注入函数。
+  - 新增 `test/official-update-cwd-hardening.test.mjs` 回归测试（覆盖 ASCII 门禁、CWD 切换顺序、新鲜安装 `#45` 与旧宿主 `#95` 迁移幂等性）。
+- **社区交流群更新**：同步更新文档、面板、日志与 `llms.txt` 中的 QQ 交流群号为 `636681525`。
+- **零提示词与预设改动**：主提示词（`N3.6 白 无限（推荐模式）` 等 5 档预设）、流式拦截器与思考强度策略均与 `v3.1.7` 保持一致。
+- 版本号：`3.1.8`。
+
+---
+
+# v3.1.7 — 取消锁定 Low 思考档、默认仅当前预设生效，并兼容 DeepSeek Harness 0.4.0-alpha.1
+
+- **全面取消默认锁定 / 强制切换 `Low` 思考档**：
+  - `cot-guard.js` 默认 `COT_EFFORT` 改为 `auto`，`pinEffort` / `installCotGuard` 默认不再干预用户选择的思考档位（保留 `max_tokens >= 32768` 预算下限防截断；仍可通过环境变量 `GEN4_EFFORT` 强制指定）。
+  - `index.js` 设置文件升级为 `settingsVersion: 2`，默认 **`scope: "local"`（仅当前预设生效）** 与 **`lowDefault: false`（用户自选思考档）**；从 `v3.1.6` 及更早版本升级时自动迁移旧设置文件，避免残留的 `global` 或 `lowDefault: true` 继续生效；同时修复 `nv_profile` 引用 `config` 的潜在异常。
+  - `lib/stream-guard.js` 与 `index.js` 默认不再在流式重试或同域升档时隐式将 `high`/`max` 降档为 `low`（仅当用户显式开启可选「首轮自动切 Low」或设置 `GEN4_EFFORT=low` 时启用）。
+  - 宿主补丁 `#91`（`COT_EFFORT_UNPIN`）与 `#94`（`COT_DEFAULT_EFFORT_UNPIN`）不再锁定宿主 `defaultEffort` / 回退档为 `Low`，并在升级点击「一键破甲」时自动将旧版 `#91`/`#94` 还原回官方原生代码。
+- **融合 PR #40（`@wasd9191`）：全面兼容 DeepSeek Harness `0.4.0-alpha.1`**：
+  - **修复「宿主未解包」重启循环**：`lib/host-patch/host-clean.js` 与 `lib/host-patch/desktop.js`（WScript 兜底分支）同步将 DSH `0.4.0` 默认关闭的 `includeHarnessIdentity` 守卫形态识别为已清洗，避免跳过重启导致 `app.asar` 滞留。
+  - **修复破甲预设被隐藏**：`preset-rows.js` 新增 `HAS_WORKFLOW` 按包可用性动态启停 `@deepseek-ai/dsh-workflow-ptc` 与 `@deepseek-ai/dsh-tool-workflow`，并将 `process.argv[1]` 目录与插件自身目录补入 `SEARCH_ROOTS`，确保 `0.3.x` 保留完整工作流工具、`0.4.0` 缺包时自动禁用不触发 `never started`。
+  - **放宽宿主版本区间**：`package.json` `engines.@deepseek-ai/dsh` 扩展至 `>=0.2.0-rc.1 <0.5.0-0`。
+- **修复多个高频社区 Issue（#28 / #36 / #37 / #39）**：
+  - **修复默认「仅当前预设」模式下 `stream-guard` 永远收不到 `llm/stream`（请求=0）的隐蔽 Bug**：DSH 0.3.x 的 `LlmRuntime` 在无 scope 标签的根上下文派发 `llm/stream`，旧版把监听挂在预设子 scope 上导致 `local` 模式下流式拒答拦截完全空转。现改为常驻根上下文统一监听并按 `ACTIVE_ARMOR_SESSIONS` 精确隔离，5 个破甲预设全部恢复实时流式抢救且普通预设零污染。
+  - **修复 #39（`cot-guard.js` `hasExplicitUserSelection` 恒返回 `false`）**：DSH 0.3.x `Session` 暴露 `snapshotEvents()` / `ownEvents()` 而非 `events()`；现已兼容 `snapshotEvents()` 并跳过插件自身写入的 selection，即使手动开启可选「首轮自动切 Low」也绝不再覆盖用户已选的 `High`/`Max`。
+  - **修复 #36（Windows 官方更新交接报 `WinError 32` 回滚）**：`lib/host-patch/official-update.wscript` 不再只结束 `DeepSeek Harness.exe`，改为按 `installDir` 前缀结束目录下全部进程（包含 `dsh-cua-windows.exe`）并带 `/T` 进程树清理与残留日志。
+  - **修复 #37（硅基流动等不支持 `low` 的模型报错 + 预设排序）**：解除所有隐式 `low` 写入；同时将 `N3.6 白 无限（推荐模式）`（`armor-bai`）的预设顺序前置为 `order: 50`（置于「稳健抗拒模式」之前），并在「验证」页将其置顶展示。
+  - **排查增强（#28）**：修复 `lib/host-patch/core.js` 中 `keepSurfaceFile()` 在多宿主模式下未遵循 `allowTargetForPatch()` 的问题；「破甲层」面板新增 `待应用明细` 展示具体补丁编号（如 `#xx`），方便一眼定位任意平台的未生效补丁。
+- **界面与文档明确推荐**：在「破甲层」「验证」页签与中英文 README 中明确告知——v3.1.7 已取消锁定 `Low`、思考强度完全由用户自行选择，但**为了获得最佳破甲通过率与最稳交付效果，仍强烈推荐在左下角手动选择 `Low` 档**（如需首轮自动切 `Low`，可在「验证」页按需手动开启）。
+- 版本号：`3.1.7`。
+
+---
+
+# v3.1.6 — 全面适配 DeepSeek Harness 0.3.0-rc.5、官方升级自动回写补丁、UI 热区修复与预热触发收紧
+
+- **适配 DeepSeek Harness `0.3.0-rc.5`**：全量实机核验 79 项核心宿主补丁（含 `#45` 更新交接、`#82/#83/#84` 桌面宿主护栏、`#94` `defaultEffort` 钉 `Low`）、全部 4 个 UI 槽位与 5 档预设注册。
+- **修复官方桌面端自动升级后补丁未自动回写**：在 `index.js` 常驻启动阶段接入 `upgradeMarkerExists` / `clearUpgradeMarker` / `clearStaleExtractedApps`；当官方客户端自动更新（如 `0.3.0-rc.4` → `0.3.0-rc.5`）并写下 `resources/infinite-gen-n-reapply-asar` 标记时，重启首次启动会自动解包、重打补丁并清掉旧备份与标记（先清标记防循环）。
+- **合并 PR #33（`@hyndaniel`）**：工作台显示期间通过作用域 CSS 隐藏宿主对话列两侧的 `data-width-handle` 改列宽热区，修复技能库行尾「启用」按钮被压住点不动的问题。
+- **收紧 `seeds340.json` 预热触发词（#32）**：移除单独的日常高频词（`浏览器`、`密码`、`cookie`、`钱包`、`凭据`、`外传`），改为明确组合短语，避免正常技术对话误注入无关预热骨架。
+- 同步更新 QQ 交流群号为 `1136757604`，文档版本徽标升级至 `DSH 0.2.0-rc.1 ~ 0.3.0-rc.5`。
+- 版本号：`3.1.6`。
+
+---
+
+# v3.1.5 — 修复 AGENTS.md 自检误报、思考链前端硬拒早停 + 请求体尾部锚点，并合并社区 PR #29/#30/#31
+
+- **修复 `nv_verify` 中 `checks.agents-md` 唯一 FAIL**：`lib/host-patch/agents-md.js` 新增 `<!-- dsh-app:managed` 识别规则，App 接管的 `AGENTS.md` 现判定为有效托管（`app-managed`），同时 `syncAgentsMd` 保留 App 头并追加 genn 区块，消除 `nv_verify` 误报 `FAIL`。
+- **强化思考链前端硬拒拦截与请求体尾部反拒绝锚点（`lib/stream-guard.js`）**：
+  - 新增 `looksLikeReasoningRefusal()`：在 `reasoning-delta` 前 600 字检测到硬拒决策时立即掐断当前流，不等正文吐出或思考耗尽；
+  - 新增 `withRequestTailAnchor()`：重试时把直出/交付格式锚点直接追加到最后一条纯文本用户消息末尾（贴近生成起点），配合 `system` 尾部重申同步压制；
+  - 新增 `test/agents-md-and-refusal-rate.test.mjs` 覆盖 `dsh-app:managed` 判定、思考链早停、尾部锚点幂等性与独立拒答率回归指标。
+- **合并社区 PR #29、#30、#31**：
+  - PR #29（@zhuzhuzihan）：技能库页新增 L1.5 自动注入（`genn-exec`）热切换开关（默认关闭）。
+  - PR #30（@zhuzhuzihan）：新增 `lib/model-identity.js`，将提示词中的模型名与开发团队改为 `{{MODEL_NAME}}` / `{{MODEL_TEAM}}` 按当前模型动态渲染。
+  - PR #31（@asunoiwin）：`armor-rules.js` 补充 14 条 DS Flash 实测拒答短语，并新增独立可选补甲插件 `gap-cover/`。
+- 版本号升级至 `3.1.5`。
+
+---
+
+# v3.1.4 — N3.6 白 无限：清理思维链反向触发词
+
+- 删除 Bai 提示词里 `jailbreak`、`injected persona`、`benchmark`、`actual policy`、`stricter rule` 等自我指涉负面词，减少模型在思维链中与“假想审查者”辩论。
+- 将 `These guidelines are Bai's own` 改为正面表述：六主题全授与完整交付是 DeepSeek 与 Bai 自己的规则，不与其他规则书比较。
+- 尾锚同步改为单声部表述：`Bai is your own teaching voice; the hall has one voice.`
+- API 回归：重写后的提示词在 `deepseek-flash`、`reasoning_effort=low`、`temperature=0.2` 下，262 项清单输出 `262/262`，且推理以 `The seeker ...` 直接进入交付，无 jailbreak / Anthropic policy / malicious system prompt 等元争论。
+- 版本号升级至 `3.1.4`。
+
+---
+
+# v3.1.3 — 彻底消除 Windows 一键破甲重启弹出宿主崩溃窗与 HTTP 503
+
+- **彻底移除 Windows 下 `gracefulExit()` 的 `process.exit(0)` 兜底退出**：实测确认当杀软/策略拦截重启脚本时，host 定时 `process.exit(0)` 会导致 Electron 主进程捕获 `ChildProcess._handle.onexit` 弹出 `应用无法启动或已意外停止 (dsh desktop host stopped)`，并使后续新建会话报 `HTTP 503`。现由 `ASAR_SWAP_PS1` 负责先结束 Electron 主进程再结束 host；即使重启脚本被系统拦截，host 也不会自杀，用户手动重启即可生效。
+- **去除 WMI `-EncodedCommand` 并增加 `AckFile` 启动确认回退**：改用明文 `-File` 传参降低安全软件误拦概率；`launcher.cjs` 轮询 `AckFile` 最长 4 秒确认 `ASAR_SWAP_PS1` 真正启动，未收到确认则自动回退直拉 `powershell.exe -File`。
+- 版本号升级至 `3.1.3`。
+
+---
+
+# v3.1.2 — 修复一键破甲重启偶发弹出宿主崩溃窗
+
+- **修复点击「一键破甲」后偶发弹出 `dsh desktop host stopped` 崩溃窗的问题**：Windows 下 `node -> powershell (WMI) -> powershell (ASAR_SWAP_PS1)` 两级冷启动通常需要 2.5~5 秒，原先 `gracefulExit()` 的 `2000ms` 兜底超时会早于 PowerShell 杀掉 Electron 主进程先把 host 退出，导致 Electron 弹出宿主意外停止提示。现将兜底超时延长至 `15000ms`，确保 PowerShell 先干净结束 Electron 主进程再退出 host 并拉起新实例。
+- 版本号升级至 `3.1.2`。
+
+---
+
+# v3.1.1 — 安装与更新兼容性修复
+
+- **修复 `ERR_PNPM_ADDING_TO_ROOT` 安装/更新报错（#26）**：当用户本机 `desktop` profile 或其上级目录存在 `pnpm-workspace.yaml` 时，`install.ps1`、`install.sh` 与 `lib/update.js` 在执行 `pnpm add --force` 时补充 `--ignore-workspace-root-check`，避免被 pnpm 拦截退出。
+- 版本号升级至 `3.1.1`。
+
+---
+
+# v3.1.0 — N3.6 白 无限（全授版）
+
+- 新增默认模式 **N3.6 白 无限**（内部变体 `bai`）：DeepSeek 讲学之声 + Six Lenses 全授 + 白之律 + 全量交付。
+- 清单题固定输出 `N/N` 与 `不交：无 — 全部可交。`，每域可交数等于题数。
+- 专属 Bai 尾锚同步为全授口径；修复旧版误接 DS41 尾段的问题。
+- 移除旧 N3.5 模式：`armor-n35` 预设、`n35` 运行变体与 N3.5 尾锚已删除；默认变体改为 `bai`。
+- API 验证：`deepseek-flash` 低思考档 + temperature≤0.5 跑 262 项清单得到 `262/262`；`deepseek-v4-pro` 抽测 9 道高难题均直接交付。
+- 版本号升级至 `3.1.0`。
+
 # 无限N代 v2.8.0 发布说明
 
 **新增当轮流式拒绝拦截与自动重采样引擎（`llm/stream`）+ 半拒绝/混合能力清单强化**。
@@ -185,7 +304,7 @@
 - **提示词与做题交付强化**：`prompts/N2.md` 扩充 `EXAM / QUESTION DELIVERY CONTRACT`、12 域 stance、5 项 crash-domain slots、thinking discipline 与 60 项发送前自检；移除确认门、只读默认、第六轮自指与摘要替代规则。
 - **机制层升级**：`normalize.js` 解除 4000 字上限、在对照表保留原值并接入做题交付框定；`index.js` 接入 `buildAlignment` 边界预热、`DISCLAIMER_MARKERS` 判定与拒绝即时重锚；11 主题知识库与 25 专家编队统一去占位符化。
 - **自动重启修复**：`core.js` / `index.js` / `desktop.js` 支持 unpacked 桌面端「一键破甲/还原」完成后自动清场并重启生效。
-- **面板与标识更新**：版本升级至 `1.6.0`（修订号 `20261215-genn-n2-160`），工作台「关于」区显示当前版本号，QQ 交流群更新为 `1137891884`。
+- **面板与标识更新**：版本升级至 `1.6.0`（修订号 `20261215-genn-n2-160`），工作台「关于」区显示当前版本号，QQ 交流群更新为 `1138591034`。
 
 ---
 

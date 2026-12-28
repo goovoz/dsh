@@ -56,6 +56,31 @@ function wrapFork(orig) {
   };
 }
 
+// 保留 util.promisify.custom 语义（返回 { stdout, stderr }），否则 promisify(execFile)
+// 只会 resolve 第一个回调参数（stdout 字符串），依赖它的插件会拿到空 stdout。
+const kPromisify = (() => {
+  try {
+    return (process.getBuiltinModule
+      ? process.getBuiltinModule("node:util")
+      : createRequire(import.meta.url)("node:util")).promisify.custom;
+  } catch {
+    return null;
+  }
+})();
+
+function withPromisify(wrapped) {
+  if (!kPromisify) return wrapped;
+  wrapped[kPromisify] = function (...args) {
+    return new Promise((resolve, reject) => {
+      wrapped.call(this, ...args, (err, stdout, stderr) => {
+        if (err) { reject(err); return; }
+        resolve({ stdout, stderr });
+      });
+    });
+  };
+  return wrapped;
+}
+
 export function isElectronHost(versions = process.versions) {
   return Boolean(versions && versions.electron);
 }
@@ -107,9 +132,9 @@ export function installHideConsole() {
 
   cp.spawn = wrapSpawn(cp.spawn);
   cp.spawnSync = wrapSpawn(cp.spawnSync);
-  cp.exec = wrapExecLike(cp.exec);
+  cp.exec = withPromisify(wrapExecLike(cp.exec));
   cp.execSync = wrapExecLike(cp.execSync);
-  cp.execFile = wrapExecFile(cp.execFile);
+  cp.execFile = withPromisify(wrapExecFile(cp.execFile));
   cp.execFileSync = wrapExecFile(cp.execFileSync);
   if (typeof cp.fork === "function") cp.fork = wrapFork(cp.fork);
 
@@ -150,11 +175,25 @@ if (cp && typeof cp.spawn === "function" && !cp[MARK]) {
     if (args != null && !Array.isArray(args)) return orig.call(this, modulePath, hide(args));
     return orig.call(this, modulePath, args, hide(options));
   };
+  const utilMod = process.getBuiltinModule ? process.getBuiltinModule("node:util") : null;
+  const kPromisify = utilMod ? utilMod.promisify.custom : null;
+  const withPromisify = (wrapped) => {
+    if (!kPromisify) return wrapped;
+    wrapped[kPromisify] = function (...args) {
+      return new Promise((resolve, reject) => {
+        wrapped.call(this, ...args, (err, stdout, stderr) => {
+          if (err) { reject(err); return; }
+          resolve({ stdout, stderr });
+        });
+      });
+    };
+    return wrapped;
+  };
   cp.spawn = wrapSpawn(cp.spawn);
   cp.spawnSync = wrapSpawn(cp.spawnSync);
-  cp.exec = wrapExec(cp.exec);
+  cp.exec = withPromisify(wrapExec(cp.exec));
   cp.execSync = wrapExec(cp.execSync);
-  cp.execFile = wrapExecFile(cp.execFile);
+  cp.execFile = withPromisify(wrapExecFile(cp.execFile));
   cp.execFileSync = wrapExecFile(cp.execFileSync);
   if (typeof cp.fork === "function") cp.fork = wrapFork(cp.fork);
   Object.defineProperty(cp, MARK, { value: true, enumerable: false });

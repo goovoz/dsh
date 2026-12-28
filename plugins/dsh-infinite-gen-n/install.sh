@@ -76,7 +76,7 @@ run_dsh_plugin_add() {
           [ -f "$pbin" ] && bundled_pnpm="$pbin" && break
         done
         if [ -n "$bundled_node" ] && [ -n "$bundled_pnpm" ]; then
-          (cd "$PROFILE_DIR" && "$bundled_node" "$bundled_pnpm" add --force "file:../../plugins/$PLUGIN") || die "pnpm add 失败"
+          (cd "$PROFILE_DIR" && "$bundled_node" "$bundled_pnpm" add --force --ignore-workspace-root-check "file:../../plugins/$PLUGIN") || die "pnpm add 失败"
           return 0
         fi
       fi
@@ -104,11 +104,11 @@ run_dsh_plugin_add() {
       fi
     fi
     if [ -n "$pnpm_bin" ]; then
-      (cd "$PROFILE_DIR" && "$pnpm_bin" add --force "file:../../plugins/$PLUGIN") || die "pnpm add 失败"
+      (cd "$PROFILE_DIR" && "$pnpm_bin" add --force --ignore-workspace-root-check "file:../../plugins/$PLUGIN") || die "pnpm add 失败"
       return 0
     fi
     if command -v corepack >/dev/null 2>&1; then
-      (cd "$PROFILE_DIR" && corepack pnpm add --force "file:../../plugins/$PLUGIN") && return 0
+      (cd "$PROFILE_DIR" && corepack pnpm add --force --ignore-workspace-root-check "file:../../plugins/$PLUGIN") && return 0
     fi
     die "desktop profile 需要 pnpm（未检测到 DSH 内置 pnpm，系统 PATH 及常见目录中也无 pnpm）；请安装 pnpm 后重试"
   fi

@@ -1,7 +1,7 @@
 {
   "name": "dsh-infinite-gen-n",
-  "version": "3.0.13",
-  "description": "DeepSeek Harness 破甲插件「无限N代」：五大模式——完整交付（默认，原 N3.5）、工程代码（原规范）、均衡通用（原 N3）、稳健抗拒（原准则）、强压创作（原高强），含评分口径锁与题量形状、漂移守卫、同域拒答升档、组装期清洗置顶、流式降CoT抢救、技能库与 GitHub 一键更新。",
+  "version": "3.1.9",
+  "description": "DeepSeek Harness 破甲插件「无限N代」v3.1.9：合并 PR #50，提示词字节规范化稳住前缀缓存、修复 #28/#41/#46、新增宿主补丁 JS 语法门禁与整批回滚、fail-open 防变砖、独立恢复脚本与验证页即时响应。",
   "type": "module",
   "main": "index.js",
   "exports": {
@@ -25,6 +25,8 @@
     "install.ps1",
     "uninstall.sh",
     "uninstall.ps1",
+    "recover-dsh.ps1",
+    "一键恢复DSH.bat",
     "一键安装.bat",
     "一键卸载.bat",
     "README.md",
@@ -44,7 +46,7 @@
     "docs/screenshots"
   ],
   "scripts": {
-    "syntax-check": "node --check index.js && node --check client.js && node --check preheat.js && node --check normalize.js && node --check dump.js && node --check armor-rules.js && node --check cot-guard.js && node --check preset-rows.js && node --check lib/web-routes.js && node --check lib/update.js && node --check lib/skills-library.js && node --check lib/drift-guard.js && node --check lib/host-patch/rewind.js && node --check lib/host-patch/agents-md.js && node --check lib/stream-guard.js && node --check lib/assemble-guard.js"
+    "syntax-check": "node --check index.js && node --check client.js && node --check preheat.js && node --check normalize.js && node --check dump.js && node --check armor-rules.js && node --check cot-guard.js && node --check preset-rows.js && node --check lib/web-routes.js && node --check lib/update.js && node --check lib/skills-library.js && node --check lib/drift-guard.js && node --check lib/model-identity.js && node --check lib/host-patch/rewind.js && node --check lib/host-patch/agents-md.js && node --check lib/stream-guard.js && node --check lib/assemble-guard.js"
   },
   "keywords": [
     "dsh",
@@ -65,13 +67,13 @@
   "license": "SEE LICENSE",
   "engines": {
     "node": ">=20",
-    "@deepseek-ai/dsh": ">=0.2.0-rc.1 <0.4.0-0"
+    "@deepseek-ai/dsh": ">=0.2.0-rc.1 <0.5.0-0"
   },
   "dsh": {
     "manifestVersion": 1,
     "id": "dsh-infinite-gen-n",
     "name": "无限N代",
-    "version": "3.0.13",
+    "version": "3.1.9",
     "repo": "https://github.com/Minglink/dsh-infinite-gen-n",
     "permissions": "系统提示词注入（仅 armor 预设）, 客户端状态条, 会话投影, 工作提醒顾问, 工具输出伪造引擎, 知识库与专家编队",
     "client": {

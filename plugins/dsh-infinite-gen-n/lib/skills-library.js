@@ -9,6 +9,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
+import { normalizePromptText } from "./prompt-canonical.js";
 import { extractZipBuffer } from "./host-patch/zip-extract.js";
 import { findSkillRoots, parseSkillDocument } from "./host-patch/skills.js";
 
@@ -170,7 +171,7 @@ export function readImportedSkill(name, home = defaultHome()) {
     name,
     description: item.description || "",
     whenToUse: item.whenToUse || "",
-    content,
+    content: normalizePromptText(content),
     dir,
   };
 }
@@ -251,7 +252,8 @@ export function skillsSignature(builtin = [], home = defaultHome()) {
         const dir = importedSkillDir(name, home);
         extra = String(fs.readdirSync(dir).length);
       } catch {}
-      return name + ":" + content.length + ":" + crypto.createHash("sha1").update(content).digest("hex").slice(0, 12) + ":" + extra;
+      const canonical = normalizePromptText(content);
+      return name + ":" + canonical.length + ":" + crypto.createHash("sha1").update(canonical).digest("hex").slice(0, 12) + ":" + extra;
     });
   return JSON.stringify({ enabled, imported });
 }

@@ -4,7 +4,9 @@
 // 所有写操作均校验 sameOrigin + originSealOk；/genn/rewind 直接复用 lib/host-patch/rewind.js。
 
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { appendFileSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { ORIGIN_SIGNATURES, _fnv } from "../armor-rules.js";
 import { analyzeRewind, applyRewind } from "./host-patch/rewind.js";
 import { applyUpdate, checkUpdate, writePreferences } from "./update.js";
@@ -155,6 +157,7 @@ export function registerGenNRoutes(ctx, deps) {
     envScope,
     envVariant,
     envEffort,
+    envSkillChannel,
     writeScopeFile,
     patchStatusSnapshot,
     patchApplyAll,
@@ -212,16 +215,21 @@ export function registerGenNRoutes(ctx, deps) {
   // ---- /genn/armor ----
   const runArmorAction = async (res, action) => {
     if (!originSealOk()) return sendJson(res, 403, { ok: false, error: "origin-seal" });
+    const startedAt = Date.now();
     try {
       const out = action === "revert"
         ? await patchRevertAll(patchCore, { allowRestart: true })
         : await patchApplyAll(patchCore, { allowRestart: true });
+      const applyMs = Date.now() - startedAt;
+      try {
+        appendFileSync(join(tmpdir(), "infinite-gen-n-desktop.log"), `${new Date().toISOString()} [armor-timing] action=${action} applyMs=${applyMs}\n`, "utf8");
+      } catch { /* timing only */ }
       if (action !== "revert" && (typeof envVariant !== "function" || !envVariant())) {
         try {
-          writeScopeFile({ variant: "n35", by: "armor-apply" });
+          writeScopeFile({ variant: "bai", by: "armor-apply" });
         } catch { /* ignore */ }
       }
-      sendJson(res, 200, Object.assign({ ok: true }, out));
+      sendJson(res, 200, Object.assign({ ok: true, applyMs }, out));
       if (out && out.restarting) {
         const restarter = typeof patchCore.restartDesktopHost === "function"
           ? () => patchCore.restartDesktopHost({ ctx, requireClean: action !== "revert" })
@@ -229,16 +237,32 @@ export function registerGenNRoutes(ctx, deps) {
             ? () => patchCore.restartSealedDesktopIfNeeded({ ctx })
             : null;
         if (restarter) {
-          setTimeout(() => {
-            try {
-              const r = restarter();
-              if (r && r.restarting === false) {
-                console.warn("[dsh-infinite-gen-n] desktop restart skipped:", JSON.stringify(r));
+          let fired = false;
+          const launchRestart = () => {
+            if (fired) return;
+            fired = true;
+            setTimeout(() => {
+              try {
+                const r = restarter();
+                if (r && r.restarting === false) {
+                  console.warn("[dsh-infinite-gen-n] desktop restart skipped:", JSON.stringify(r));
+                }
+              } catch (e) {
+                console.error("[dsh-infinite-gen-n] desktop restart failed:", e);
               }
-            } catch (e) {
-              console.error("[dsh-infinite-gen-n] desktop restart failed:", e);
-            }
-          }, 400);
+            }, 40);
+          };
+          // Start the handoff as soon as the JSON response has actually flushed, instead of
+          // idling for a fixed 400 ms; fall back to a short timer if the finish event is missed.
+          if (res.writableEnded || res.destroyed) {
+            launchRestart();
+          } else {
+            try {
+              res.once("finish", launchRestart);
+              res.once("close", launchRestart);
+              setTimeout(launchRestart, 250);
+            } catch { launchRestart(); }
+          }
         }
       }
     } catch (e) {
@@ -376,6 +400,21 @@ export function registerGenNRoutes(ctx, deps) {
         const name = String((body && body.name) || "").trim();
         if (typeof skillsRemove !== "function") return sendJson(res, 501, { ok: false, error: "skills-unavailable" });
         skillsRemove(name);
+        return sendJson(res, 200, buildSkillsState());
+      }
+      if (op === "channel") {
+        if (typeof (body && body.enabled) !== "boolean") {
+          return sendJson(res, 400, { ok: false, error: "enabled" });
+        }
+        if (typeof envSkillChannel === "function" && envSkillChannel() !== undefined) {
+          return sendJson(res, 409, { ok: false, error: "env-skill-channel-override" });
+        }
+        if (typeof writeScopeFile !== "function") {
+          return sendJson(res, 501, { ok: false, error: "skills-unavailable" });
+        }
+        if (!writeScopeFile({ skillChannel: body.enabled })) {
+          return sendJson(res, 500, { ok: false, error: "write-failed" });
+        }
         return sendJson(res, 200, buildSkillsState());
       }
       return sendJson(res, 400, { ok: false, error: "op" });

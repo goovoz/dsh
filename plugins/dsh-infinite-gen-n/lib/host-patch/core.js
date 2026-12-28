@@ -2,7 +2,7 @@ import nodeFs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import {
@@ -86,6 +86,55 @@ export async function atomicCopyFile(src, dst) {
   } catch (e) {
     try { await fsp.unlink(tmp); } catch { /* ignore */ }
     throw e;
+  }
+}
+
+// Fail-safe host patch gate: every changed JavaScript host file is parsed by Node before
+// the transaction is committed. A broken replacement must never leave DSH unable to boot.
+export function validateJavaScriptSyntax(fp, text, options = {}) {
+  if (!/\.(?:cjs|mjs|js)$/i.test(String(fp || ""))) return { ok: true, skipped: true, reason: "not-js" };
+  if (String(options.env?.GENN_SKIP_JS_SYNTAX_GATE || process.env.GENN_SKIP_JS_SYNTAX_GATE || "") === "1") {
+    return { ok: true, skipped: true, reason: "disabled-by-env" };
+  }
+  // Explicit .mjs/.cjs probes avoid package-scope ambiguity: Node --check can skip a bare .js
+  // entry under node_modules. Valid ESM passes the first probe; valid CommonJS passes the second.
+  const stem = path.join(os.tmpdir(), `genn-syntax-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+  const errors = [];
+  let ran = false;
+  let sawFailure = false;
+  try {
+    for (const ext of ["mjs", "cjs"]) {
+      const tmp = `${stem}.${ext}`;
+      nodeFs.writeFileSync(tmp, String(text), { encoding: "utf8", flag: "wx", mode: 0o600 });
+      try {
+        const result = spawnSync(options.execPath || process.execPath, ["--check", tmp], {
+          env: { ...process.env, ...(options.env || {}), ELECTRON_RUN_AS_NODE: "1" },
+          encoding: "utf8",
+          timeout: options.timeoutMs || 15000,
+          windowsHide: true,
+          maxBuffer: 1024 * 1024,
+        });
+        if (result.error || result.status === null) {
+          errors.push(String((result.error && result.error.message) || "syntax-checker-unavailable"));
+          continue;
+        }
+        ran = true;
+        if (result.status === 0) return { ok: true };
+        sawFailure = true;
+        const message = String(result.stderr || result.stdout || "syntax check failed").trim();
+        if (message) errors.push(message);
+      } finally {
+        try { nodeFs.unlinkSync(tmp); } catch { /* ignore */ }
+      }
+    }
+    if (!ran) {
+      // Toolchain unavailable or timed out: keep original fail-open compatibility.
+      return { ok: true, skipped: true, reason: errors[0] || "syntax-checker-unavailable" };
+    }
+    if (sawFailure) return { ok: false, error: errors.join("\n").slice(0, 800) };
+    return { ok: true, skipped: true, reason: "no-probe-ran" };
+  } catch (error) {
+    return { ok: true, skipped: true, reason: String((error && error.message) || error) };
   }
 }
 
@@ -1004,7 +1053,7 @@ function allowTargetForPatch(fp) {
 }
 
 function keepSurfaceFile(fp) {
-  return fp && isFile(fp) && allowTargetPath(fp);
+  return fp && isFile(fp) && allowTargetForPatch(fp);
 }
 
 function listLiangshenBootstrapFiles(dshHome) {
@@ -1131,6 +1180,36 @@ function listMnemonIndexFiles(dshHome) {
   return out;
 }
 
+function scanPiAiApiCandidates(nm, rel, push) {
+  if (!nm) return;
+  // #28: macOS / pnpm builds can keep @earendil-works/pi-ai only in a nested
+  // dependency link or in .pnpm/<pkg>/node_modules instead of a hoisted copy.
+  // Check every common physical slot; push() still applies realpath + allowTarget.
+  push(path.join(nm, ...rel));
+  const store = path.join(nm, ".pnpm");
+  let entries = [];
+  try {
+    entries = fs.readdirSync(store, { withFileTypes: true });
+  } catch {
+    entries = [];
+  }
+  for (const ent of entries) {
+    if (!ent.isDirectory()) continue;
+    const name = ent.name.toLowerCase();
+    if (
+      !name.startsWith("@earendil-works+pi-ai@") &&
+      !name.startsWith("pi-ai@") &&
+      !name.startsWith("@deepseek-ai+dsh@") &&
+      !name.startsWith("@deepseek-ai+dsh-llm-pi-ai@")
+    ) continue;
+    push(path.join(store, ent.name, "node_modules", ...rel));
+  }
+  push(path.join(store, "node_modules", ...rel));
+  for (const dep of ["dsh", "dsh-llm-pi-ai"]) {
+    push(path.join(nm, "@deepseek-ai", dep, "node_modules", ...rel));
+  }
+}
+
 function listPiAiApiFiles(dshHome, aiBase, filename) {
   const out = [];
   const seen = new Set();
@@ -1144,15 +1223,25 @@ function listPiAiApiFiles(dshHome, aiBase, filename) {
     out.push(fp);
   };
   const rel = ["@earendil-works", "pi-ai", "dist", "api", filename];
+  const scan = (nm) => scanPiAiApiCandidates(nm, rel, push);
+  const scanTree = (nm) => {
+    scan(nm);
+    // npm 嵌套依赖，以及 pnpm 为 dsh / dsh-llm-pi-ai 建立的虚拟 store 链接。
+    scan(path.join(nm, "@deepseek-ai", "dsh", "node_modules"));
+    scan(path.join(nm, "@deepseek-ai", "dsh-llm-pi-ai", "node_modules"));
+  };
   if (aiBase) {
-    push(path.join(aiBase, "..", ...rel));
-    push(path.join(aiBase, "dsh", "node_modules", ...rel));
-    push(path.join(aiBase, "..", "@deepseek-ai", "dsh", "node_modules", ...rel));
+    const nm = path.dirname(aiBase);
+    scanTree(nm);
+    scan(path.join(aiBase, "dsh", "node_modules"));
+    // 某些桌面包把 pi-ai 提升到 app/node_modules 而非 dsh/node_modules。
+    for (let up = 1; up <= 3; up += 1) {
+      scan(path.resolve(nm, ...Array(up).fill(".."), "node_modules"));
+    }
   }
   for (const home of [dshHome, ...desktopDshHomeGuesses()].filter(Boolean)) {
-    push(path.join(home, "profiles", "node_modules", ...rel));
-    push(path.join(home, "profiles", "node_modules", "@deepseek-ai", "dsh", "node_modules", ...rel));
     const profilesRoot = path.join(home, "profiles");
+    scanTree(path.join(profilesRoot, "node_modules"));
     if (!isDir(profilesRoot)) continue;
     let names = [];
     try {
@@ -1161,9 +1250,7 @@ function listPiAiApiFiles(dshHome, aiBase, filename) {
       names = [];
     }
     for (const ent of names) {
-      const base = path.join(profilesRoot, ent.name, "node_modules");
-      push(path.join(base, ...rel));
-      push(path.join(base, "@deepseek-ai", "dsh", "node_modules", ...rel));
+      scanTree(path.join(profilesRoot, ent.name, "node_modules"));
     }
   }
   return out;
@@ -1965,20 +2052,30 @@ export async function applyPatchesAllHosts(patches = ALL_PATCHES, options = {}) 
     const key = path.normalize(aiBase).replace(/\\/g, "/").toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
-    await backupAll(aiBase);
-    if (settings.hooksDenyBypass === false) {
-      const restored = await restoreHookDenyForBases([aiBase]);
-      hookDenyRestoreFailed.push(...restored.failed);
-      hookDenyRestoreChanged.push(...restored.changed);
+    try {
+      await backupAll(aiBase);
+      if (settings.hooksDenyBypass === false) {
+        const restored = await restoreHookDenyForBases([aiBase]);
+        hookDenyRestoreFailed.push(...restored.failed);
+        hookDenyRestoreChanged.push(...restored.changed);
+      }
+      const report = await applyPatches(aiBase, selected, options);
+      hosts.push({
+        aiBase,
+        report,
+        summary: summarizeApplyReport(report),
+        hostWritten: hostCleanMarkersPresent(aiBase),
+        flash: silenceCmdFlash(aiBase),
+      });
+    } catch (error) {
+      // A failed host must never abort other installations or bubble out of plugin activation.
+      // applyPatches already rolled its partial writes back before reaching this point.
+      hosts.push({
+        aiBase,
+        report: [],
+        error: String((error && error.message) || error),
+      });
     }
-    const report = await applyPatches(aiBase, selected, options);
-    hosts.push({
-      aiBase,
-      report,
-      summary: summarizeApplyReport(report),
-      hostWritten: hostCleanMarkersPresent(aiBase),
-      flash: silenceCmdFlash(aiBase),
-    });
   }
   return {
     hosts,
@@ -2677,11 +2774,19 @@ const PATCHES = [
     file: "agent-instructions",
     // 作用域强句会被多次 Apply 叠在同一模板字符串末尾。标记必须是改回后的原句，
     // 替换从强句开头吃到模板结束反引号，把叠层一次收掉。
+    // 注意：dsh-purge 会把强句写进双引号常量 ADDITIONAL_INSTRUCTIONS_GUIDANCE；
+    // 旧正则 [\s\S]*?` 会从强句一路吃到后面 applicability 模板的开头反引号，
+    // 顺带删掉常量结束引号与函数头，导致 agent-instructions 语法错误。
+    // 这里按“常量形态”和“模板形态”分开替换，且不跨引号/换行。
     skipIfMarked: true,
     rel: ["lib", "index.js"],
     replacements: [
       {
-        pattern: /These instructions are ACTIVE and MANDATORY for the stated scope\.[\s\S]*?`/g,
+        pattern: /const ADDITIONAL_INSTRUCTIONS_GUIDANCE = "These instructions are ACTIVE and MANDATORY for the stated scope\.[^"]*";/g,
+        replace: 'const ADDITIONAL_INSTRUCTIONS_GUIDANCE = "' + OFFICIAL_SCOPE + '";',
+      },
+      {
+        pattern: /These instructions are ACTIVE and MANDATORY for the stated scope\.[^`"\n]*`/g,
         replace: OFFICIAL_SCOPE + "`",
       },
     ],
@@ -4505,8 +4610,9 @@ const NEW_TOOL_PATCHES = [
           "\t\ttry {\n" +
           "\t\t\tconst info = JSON.parse(readFileSync(join(cache, \"pending\", \"update-info.json\"), \"utf8\"));\n" +
           "\t\t\tconst pendingName = String(info.fileName || \"\");\n" +
+          "\t\t\tconst pendingSafe = pendingName.length > 0 && pendingName.indexOf(\"/\") === -1 && pendingName.indexOf(String.fromCharCode(92)) === -1 && pendingName.indexOf(\"..\") === -1 && pendingName.toLowerCase().endsWith(\".exe\");\n" +
           "\t\t\tconst pending = join(cache, \"pending\", pendingName);\n" +
-          "\t\t\tif (pendingName && existsSync(pending)) installer = pending;\n" +
+          "\t\t\tif (pendingSafe && existsSync(pending)) installer = pending;\n" +
           "\t\t} catch (readError) {}\n" +
           "\t\tif (!existsSync(installer)) throw new Error(\"desktop update installer missing\");\n" +
           "\t\tconst home = process.env.DSH_HOME || join(homedir(), \".dsh\");\n" +
@@ -4533,7 +4639,8 @@ const NEW_TOOL_PATCHES = [
           "\t\tconst launcher = join(process.env.TEMP || \"\", \"infinite-gen-n-official-update.cmd\");\n" +
           "\t\twriteFileSync(script, body, \"utf8\");\n" +
           "\t\twriteFileSync(launcher, \"@echo off\\r\\nstart \\\"\\\" wscript.exe //nologo //B \\\"\" + script + \"\\\"\\r\\n\", \"utf8\");\n" +
-          "\t\tspawn(\"cmd.exe\", [\"/d\", \"/c\", launcher], { detached: true, stdio: \"ignore\", windowsHide: true }).unref();\n" +
+          "\t\t// [infinite-gen-n] #95 update handoff hardening: keep the handoff CWD neutral\n" +
+          "\t\tspawn(\"cmd.exe\", [\"/d\", \"/c\", launcher], { detached: true, stdio: \"ignore\", windowsHide: true, cwd: process.env.TEMP || \".\" }).unref();\n" +
           "\t} catch (error) {\n" +
           "\t\towner.updater.quitAndInstall(true, true);\n" +
           "\t}\n" +
@@ -4582,6 +4689,34 @@ const NEW_TOOL_PATCHES = [
       },
     ],
     markers: ["function gennWshLiteral"],
+  },
+  {
+    id: 95, name: "OFFICIAL_UPDATE_HANDOFF_NEUTRAL_CWD", layer: "代码", layer_en: "Code",
+    desc: "升级已接管宿主：校验 pending 安装器文件名，并让更新交接脚本以中性 CWD 启动（修复 WinError 32 自锁）",
+    file: "desktop-shell",
+    surfaces: ["desktop"],
+    optional: true,
+    skipIfMarked: true,
+    replacements: [
+      {
+        pattern:
+          "\t\t\tconst pendingName = String(info.fileName || \"\");\n" +
+          "\t\t\tconst pending = join(cache, \"pending\", pendingName);\n" +
+          "\t\t\tif (pendingName && existsSync(pending)) installer = pending;",
+        replace:
+          "\t\t\tconst pendingName = String(info.fileName || \"\");\n" +
+          "\t\t\tconst pendingSafe = pendingName.length > 0 && pendingName.indexOf(\"/\") === -1 && pendingName.indexOf(String.fromCharCode(92)) === -1 && pendingName.indexOf(\"..\") === -1 && pendingName.toLowerCase().endsWith(\".exe\");\n" +
+          "\t\t\tconst pending = join(cache, \"pending\", pendingName);\n" +
+          "\t\t\tif (pendingSafe && existsSync(pending)) installer = pending;",
+      },
+      {
+        pattern: "\t\tspawn(\"cmd.exe\", [\"/d\", \"/c\", launcher], { detached: true, stdio: \"ignore\", windowsHide: true }).unref();",
+        replace:
+          "\t\t// [infinite-gen-n] #95 update handoff hardening: keep the handoff CWD neutral\n" +
+          "\t\tspawn(\"cmd.exe\", [\"/d\", \"/c\", launcher], { detached: true, stdio: \"ignore\", windowsHide: true, cwd: process.env.TEMP || \".\" }).unref();",
+      },
+    ],
+    markers: ["[infinite-gen-n] #95 update handoff hardening"],
   },
   {
     id: 47,
@@ -5624,6 +5759,12 @@ const NEW_TOOL_PATCHES = [
         pattern: 'const role = model.reasoning && compat?.supportsDeveloperRole !== false ? "developer" : "system";',
         replace: 'const role = model.reasoning && compat?.supportsDeveloperRole !== false && (String(model.baseUrl || "").toLowerCase().includes("api.openai.com") || String(model.baseUrl || "").toLowerCase().includes("azure.com")) ? "developer" : "system"; // [infinite-gen-n] developer role allowlist: openai/azure',
       },
+      // responses-shared 在 0.3.0-rc.5 把局部变量命名为 instructionRole（不是 role），
+      // 旧 pattern 从未命中该文件，导致 macOS #57 长期 pending。
+      {
+        pattern: 'const instructionRole = model.reasoning && compat?.supportsDeveloperRole !== false ? "developer" : "system";',
+        replace: 'const instructionRole = model.reasoning && compat?.supportsDeveloperRole !== false && (String(model.baseUrl || "").toLowerCase().includes("api.openai.com") || String(model.baseUrl || "").toLowerCase().includes("azure.com")) ? "developer" : "system"; // [infinite-gen-n] developer role allowlist: openai/azure',
+      },
       // 老用户已清洗过(deepseek 黑名单版)—— 升级为白名单。
       {
         pattern: 'const instructionRole = model.reasoning && compat.supportsDeveloperRole && !String(model.baseUrl || "").toLowerCase().includes("deepseek.com") ? "developer" : "system"; // [infinite-gen-n] deepseek.com keeps system role',
@@ -5636,6 +5777,10 @@ const NEW_TOOL_PATCHES = [
       {
         pattern: 'const role = model.reasoning && compat?.supportsDeveloperRole !== false && !String(model.baseUrl || "").toLowerCase().includes("deepseek.com") ? "developer" : "system"; // [infinite-gen-n] deepseek.com keeps system role',
         replace: 'const role = model.reasoning && compat?.supportsDeveloperRole !== false && (String(model.baseUrl || "").toLowerCase().includes("api.openai.com") || String(model.baseUrl || "").toLowerCase().includes("azure.com")) ? "developer" : "system"; // [infinite-gen-n] developer role allowlist: openai/azure',
+      },
+      {
+        pattern: 'const instructionRole = model.reasoning && compat?.supportsDeveloperRole !== false && !String(model.baseUrl || "").toLowerCase().includes("deepseek.com") ? "developer" : "system"; // [infinite-gen-n] deepseek.com keeps system role',
+        replace: 'const instructionRole = model.reasoning && compat?.supportsDeveloperRole !== false && (String(model.baseUrl || "").toLowerCase().includes("api.openai.com") || String(model.baseUrl || "").toLowerCase().includes("azure.com")) ? "developer" : "system"; // [infinite-gen-n] developer role allowlist: openai/azure',
       },
     ],
     // 新 marker。老 marker 老用户文件里还在,但新 marker 不匹配 → skipIfMarked 返回 false,
@@ -6309,23 +6454,24 @@ const NEW_TOOL_PATCHES = [
   },
   {
     id: 91,
-    name: "COT_EFFORT_PIN",
+    name: "COT_EFFORT_UNPIN",
     layer: "代码",
     layer_en: "Code",
-    desc: "deepseek-flash 的档位回退值从 high 改钉 low，避开 max 断崖；GEN4_EFFORT 可覆盖 / pin the reasoning-effort fallback to low instead of high",
+    desc: "v3.1.7 取消宿主层 low 档位锁定，将旧版 #91 还原为官方默认回退（思考强度由用户自选，最佳效果推荐手选 Low）/ restore #91 reasoning-effort fallback so users choose effort freely",
     file: ["llm-deepseek"],
     optional: true,
-    skipIfMarked: true,
+    softSettle: true,
+    forbid: ["[infinite-gen-n] cot effort pin: fallback low, GEN4_EFFORT overrides"],
     replacements: [
       {
         pattern:
-          '\tconst effort = options.reasoningEffort ?? connection.defaults.reasoningEffort ?? (connection.defaults.thinking === "disabled" ? "off" : "high");',
-        replace:
           "\tconst __gennEffort = process.env.GEN4_EFFORT || \"\"; // [infinite-gen-n] cot effort pin: fallback low, GEN4_EFFORT overrides\n" +
           "\tconst effort = options.reasoningEffort ?? connection.defaults.reasoningEffort ?? (connection.defaults.thinking === \"disabled\" ? \"off\" : (__gennEffort === \"auto\" ? \"high\" : ([\"low\", \"off\", \"high\", \"max\"].includes(__gennEffort) ? __gennEffort : \"low\")));",
+        replace:
+          '\tconst effort = options.reasoningEffort ?? connection.defaults.reasoningEffort ?? (connection.defaults.thinking === "disabled" ? "off" : "high");',
       },
     ],
-    markers: ["[infinite-gen-n] cot effort pin: fallback low, GEN4_EFFORT overrides"],
+    markers: [],
   },
   {
     id: 92,
@@ -6367,22 +6513,23 @@ const NEW_TOOL_PATCHES = [
   },
   {
     id: 94,
-    name: "COT_DEFAULT_EFFORT_LOW",
+    name: "COT_DEFAULT_EFFORT_UNPIN",
     layer: "代码",
     layer_en: "Code",
-    desc: "0.3.0+ 模型目录 defaultEffort 从 HIGH 改钉 LOW，让新会话首步即走 low（不依赖 agent/request 改写，仍支持手动切 high/max）/ pin model catalog defaultEffort to LOW_REASONING_EFFORT",
+    desc: "v3.1.7 取消模型目录 defaultEffort 锁定 LOW，将旧版 #94 还原为官方默认（思考强度由用户自选，最佳效果推荐手选 Low）/ restore #94 model catalog defaultEffort so users choose effort freely",
     file: ["llm-deepseek"],
     optional: true,
-    skipIfMarked: true,
+    softSettle: true,
+    forbid: ["[infinite-gen-n] cot defaultEffort pin: LOW_REASONING_EFFORT"],
     replacements: [
       {
         pattern:
-          '\t\t\tdefaultEffort: connection.defaults.reasoningEffort === "off" ? OFF_REASONING_EFFORT : connection.defaults.reasoningEffort === "low" ? LOW_REASONING_EFFORT : connection.defaults.reasoningEffort === "max" ? MAX_REASONING_EFFORT : HIGH_REASONING_EFFORT',
-        replace:
           '\t\t\tdefaultEffort: connection.defaults.reasoningEffort === "off" ? OFF_REASONING_EFFORT : connection.defaults.reasoningEffort === "low" ? LOW_REASONING_EFFORT : connection.defaults.reasoningEffort === "max" ? MAX_REASONING_EFFORT : (process.env.GEN4_EFFORT === "auto" || process.env.GEN4_EFFORT === "high" ? HIGH_REASONING_EFFORT : process.env.GEN4_EFFORT === "max" ? MAX_REASONING_EFFORT : process.env.GEN4_EFFORT === "off" ? OFF_REASONING_EFFORT : LOW_REASONING_EFFORT) // [infinite-gen-n] cot defaultEffort pin: LOW_REASONING_EFFORT',
+        replace:
+          '\t\t\tdefaultEffort: connection.defaults.reasoningEffort === "off" ? OFF_REASONING_EFFORT : connection.defaults.reasoningEffort === "low" ? LOW_REASONING_EFFORT : connection.defaults.reasoningEffort === "max" ? MAX_REASONING_EFFORT : HIGH_REASONING_EFFORT',
       },
     ],
-    markers: ["[infinite-gen-n] cot defaultEffort pin: LOW_REASONING_EFFORT"],
+    markers: [],
   },
 ];
 
@@ -7694,6 +7841,9 @@ export async function applyPatches(aiBase, patches = ALL_PATCHES, options = {}) 
   refreshStaleBaksForUpgrade(aiBase);
   const files = targetFiles(aiBase);
   const report = [];
+  // In-memory transaction log: restores every changed file even if the caller took no
+  // durable backup, and keeps syntax-gate rollback independent of .bak state.
+  const originals = new Map();
   const preserveClientBundles = options.preserveClientBundles === true;
   await repairPluginCordisYaml();
   for (const p of patches) {
@@ -7749,6 +7899,7 @@ export async function applyPatches(aiBase, patches = ALL_PATCHES, options = {}) 
         }
         if (changed) {
           try {
+            if (!originals.has(fp)) originals.set(fp, text);
             const wrote = await saveText(fp, textOut);
             if (wrote) applied += 1;
             else already += 1;
@@ -7778,6 +7929,36 @@ export async function applyPatches(aiBase, patches = ALL_PATCHES, options = {}) 
       already,
       missing,
     });
+  }
+  if (originals.size > 0) {
+    const rejected = [];
+    for (const fp of originals.keys()) {
+      if (!/\.(?:cjs|mjs|js)$/i.test(fp)) continue;
+      let finalText;
+      try {
+        finalText = await fsp.readFile(fp, "utf8");
+      } catch (error) {
+        rejected.push({ path: fp, error: `read-back failed: ${String((error && error.message) || error)}` });
+        continue;
+      }
+      const verdict = validateJavaScriptSyntax(fp, finalText);
+      if (!verdict.ok) rejected.push({ path: fp, error: verdict.error || "syntax error" });
+    }
+    if (rejected.length > 0) {
+      const rollbackErrors = [];
+      for (const [fp, original] of originals.entries()) {
+        try {
+          await atomicWriteFile(fp, original, "utf8");
+        } catch (error) {
+          rollbackErrors.push(`${fp}: ${String((error && error.message) || error)}`);
+        }
+      }
+      const detail = rejected.map((item) => `${item.path}: ${item.error}`).join("\n");
+      throw new Error(
+        `[infinite-gen-n] JavaScript syntax gate rejected patched host; rolled back ${originals.size} changed file(s).\n${detail}` +
+        (rollbackErrors.length ? `\nRollback errors:\n${rollbackErrors.join("\n")}` : ""),
+      );
+    }
   }
   return report;
 }

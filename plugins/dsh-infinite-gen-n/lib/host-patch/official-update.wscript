@@ -5,25 +5,63 @@ var resources = __RESOURCES_JSON__;
 var installDir = __INSTALL_DIR_JSON__;
 if (installDir.length > 3) installDir = installDir.replace(/[\\\/]+$/, '');
 var logPath = __LOG_JSON__;
+// [infinite-gen-n] #95 keep the helper and installer CWD outside installDir.
 var fso = new ActiveXObject('Scripting.FileSystemObject');
 var sh = new ActiveXObject('WScript.Shell');
+var neutralCwd = fso.GetSpecialFolder(2).Path;
 var wmi = GetObject('winmgmts:\\\\.\\root\\cimv2');
 function z(n) { return (n < 10 ? '0' : '') + n; }
 function stamp() { var d = new Date(); return d.getFullYear() + '-' + z(d.getMonth() + 1) + '-' + z(d.getDate()) + 'T' + z(d.getHours()) + ':' + z(d.getMinutes()) + ':' + z(d.getSeconds()); }
 function log(m) { var f = fso.OpenTextFile(logPath, 8, true); f.WriteLine(stamp() + ' ' + m); f.Close(); }
-function samePath(a, b) { return String(a || '').replace(/\//g, '\\').toLowerCase() === String(b || '').replace(/\//g, '\\').toLowerCase(); }
-function pids() { var out = []; var e = new Enumerator(wmi.ExecQuery("SELECT ProcessId, ExecutablePath FROM Win32_Process WHERE Name = 'DeepSeek Harness.exe'")); for (; !e.atEnd(); e.moveNext()) { var p = e.item(); if (samePath(p.ExecutablePath, exe)) out.push(p.ProcessId); } return out; }
+function normPath(p) { return String(p || '').replace(/\//g, '\\').toLowerCase(); }
+function samePath(a, b) { return normPath(a) === normPath(b); }
+var installRootNorm = normPath(installDir).replace(/\\+$/, '');
+function isUnderInstallDir(ep) {
+  if (!ep) return false;
+  var n = normPath(ep);
+  if (samePath(n, exe)) return true;
+  return Boolean(installRootNorm && n.indexOf(installRootNorm + '\\') === 0);
+}
+function listProcesses() {
+  var out = [];
+  var e = new Enumerator(wmi.ExecQuery("SELECT ProcessId, ExecutablePath FROM Win32_Process WHERE ExecutablePath IS NOT NULL"));
+  for (; !e.atEnd(); e.moveNext()) {
+    var p = e.item();
+    if (isUnderInstallDir(p.ExecutablePath)) {
+      out.push({ pid: p.ProcessId, path: String(p.ExecutablePath || '') });
+    }
+  }
+  return out;
+}
+function pidsOf(items) {
+  var out = [];
+  for (var i = 0; i < items.length; i++) out.push(items[i].pid);
+  return out;
+}
+function describeProcs(items) {
+  var out = [];
+  for (var i = 0; i < items.length; i++) out.push(items[i].pid + ':' + items[i].path);
+  return out.join('; ');
+}
 function killHarness(waitMs) {
-  var list = pids();
-  for (var i = 0; i < list.length; i++) sh.Run('taskkill.exe /F /PID ' + list[i], 0, true);
-  var deadline = new Date().getTime() + (waitMs || 10000);
-  var left = list;
+  var initialItems = listProcesses();
+  var initial = pidsOf(initialItems);
+  for (var i = 0; i < initial.length; i++) sh.Run('taskkill.exe /F /T /PID ' + initial[i], 0, true);
+  var start = new Date().getTime();
+  var limit = waitMs || 10000;
+  var deadline = start + limit;
+  var retried = false;
+  var leftItems = initialItems;
   while (new Date().getTime() < deadline) {
-    left = pids();
-    if (left.length === 0) break;
+    leftItems = listProcesses();
+    if (leftItems.length === 0) break;
+    if (!retried && (new Date().getTime() - start) >= Math.floor(limit / 2)) {
+      retried = true;
+      for (var j = 0; j < leftItems.length; j++) sh.Run('taskkill.exe /F /T /PID ' + leftItems[j].pid, 0, true);
+    }
     WScript.Sleep(200);
   }
-  return { initial: list, left: left };
+  return { initial: initial, left: pidsOf(leftItems), leftItems: leftItems };
 }
 function fileSize(fp) { if (!fso.FileExists(fp)) return -1; return fso.GetFile(fp).Size; }
 function fileStamp(fp) { if (!fso.FileExists(fp)) return ''; return String(fso.GetFile(fp).DateLastModified); }
@@ -43,10 +81,28 @@ function releaseLock() {
 log('update-begin');
 acquireLock();
 try {
+  // [infinite-gen-n] #95 DSH's main process runs with CWD = installDir. A Windows
+  // process inherits that CWD, and MoveFileExW(installDir, installDir.old-{GUID})
+  // fails with Win32 error 32 while any live process still holds it. Move this
+  // wscript process (and the installer it launches) to the neutral TEMP directory
+  // before killing DSH or running the installer. Fail closed before killing DSH.
+  try {
+    var inheritedCwd = String(sh.CurrentDirectory);
+    var neutralCwdNorm = normPath(neutralCwd);
+    if (samePath(neutralCwdNorm, installRootNorm) || neutralCwdNorm.indexOf(installRootNorm + '\\') === 0) {
+      throw new Error('neutral cwd is inside installDir');
+    }
+    sh.CurrentDirectory = neutralCwd;
+    log('cwd ' + inheritedCwd + ' -> ' + String(sh.CurrentDirectory));
+  } catch (cwdErr) {
+    log('cwd-ERR ' + (cwdErr && cwdErr.message ? cwdErr.message : cwdErr));
+    throw cwdErr;
+  }
   WScript.Sleep(800);
   var stopped = killHarness(20000);
   log('pids ' + stopped.initial.join(','));
   log('left ' + stopped.left.length);
+  if (stopped.leftItems && stopped.leftItems.length > 0) log('left-detail ' + describeProcs(stopped.leftItems));
   var asar = resources + '\\app.asar';
   var bak = asar + '.bak';
   var appDir = resources + '\\app';

@@ -486,12 +486,19 @@ export function resolveBundledPnpm({ home = defaultHome(), env = process.env, ex
   return null;
 }
 
+function fileSpec(file) {
+  // Windows 上 pnpm 不会解码 file:/// URL 中的百分号编码（中文用户名等会变成 %E8...），
+  // 从而导致 ERR_PNPM_LINKED_PKG_DIR_NOT_FOUND。改用未编码的 file:C:/... 形式。
+  if (process.platform === "win32") return "file:" + path.resolve(file).split(path.sep).join("/");
+  return pathToFileURL(file).href;
+}
+
 function runPnpmAdd(site, file, home) {
   const pnpm = resolveBundledPnpm({ home });
   if (!pnpm) throw new Error("找不到 pnpm（未检测到 DSH 内置 pnpm，系统 PATH 中也无 pnpm）");
   const rel = path.relative(site.dir, file).split(path.sep).join("/");
-  const spec = rel && !rel.startsWith("..") && !path.isAbsolute(rel) ? rel : pathToFileURL(file).href;
-  const args = [...pnpm.prefix, "add", "--force", spec];
+  const spec = rel && !rel.startsWith("..") && !path.isAbsolute(rel) ? rel : fileSpec(file);
+  const args = [...pnpm.prefix, "add", "--force", "--ignore-workspace-root-check", spec];
   const env = { ...process.env, DSH_HOME: home, DSH_PROFILE: site.profile };
   try {
     execFileSync(pnpm.command, args, {
@@ -518,7 +525,7 @@ function defaultRunInstall(site, file, home) {
   const isJs = /\.(?:[cm]?js)$/i.test(cli);
   const command = isJs ? process.execPath : cli;
   const baseArgs = isJs ? [cli] : [];
-  const args = [...baseArgs, "plugin", "--profile", site.profile, "add", pathToFileURL(file).href];
+  const args = [...baseArgs, "plugin", "--profile", site.profile, "add", fileSpec(file)];
   const env = { ...process.env, DSH_HOME: home, DSH_PROFILE: site.profile };
   if (process.versions && process.versions.electron) env.ELECTRON_RUN_AS_NODE = "1";
   try {
@@ -630,8 +637,8 @@ async function runPnpmAddAsync(site, file, home) {
   const pnpm = resolveBundledPnpm({ home });
   if (!pnpm) throw new Error("找不到 pnpm（未检测到 DSH 内置 pnpm，系统 PATH 中也无 pnpm）");
   const rel = path.relative(site.dir, file).split(path.sep).join("/");
-  const spec = rel && !rel.startsWith("..") && !path.isAbsolute(rel) ? rel : pathToFileURL(file).href;
-  const args = [...pnpm.prefix, "add", "--force", spec];
+  const spec = rel && !rel.startsWith("..") && !path.isAbsolute(rel) ? rel : fileSpec(file);
+  const args = [...pnpm.prefix, "add", "--force", "--ignore-workspace-root-check", spec];
   const env = { ...process.env, DSH_HOME: home, DSH_PROFILE: site.profile };
   try {
     await execFilePromise(pnpm.command, args, {
@@ -656,7 +663,7 @@ async function defaultRunInstallAsync(site, file, home) {
   const isJs = /\.(?:[cm]?js)$/i.test(cli);
   const command = isJs ? process.execPath : cli;
   const baseArgs = isJs ? [cli] : [];
-  const args = [...baseArgs, "plugin", "--profile", site.profile, "add", pathToFileURL(file).href];
+  const args = [...baseArgs, "plugin", "--profile", site.profile, "add", fileSpec(file)];
   const env = { ...process.env, DSH_HOME: home, DSH_PROFILE: site.profile };
   if (process.versions && process.versions.electron) env.ELECTRON_RUN_AS_NODE = "1";
   try {

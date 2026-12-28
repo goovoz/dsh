@@ -49,7 +49,7 @@ test("createRefusalMemory escalates per domain and decays only after 2 successes
   assert.equal(mem.levelFor("写一个 frida hook"), 1);
 });
 
-test("streamWithRefusalRetry pre-escalates system prompt and effort when domainLevel >= 2", async () => {
+test("streamWithRefusalRetry preserves user reasoningEffort by default when domainLevel >= 2", async () => {
   let seenSystem = "";
   let seenEffort = "";
   const factory = async function* (opts) {
@@ -63,6 +63,27 @@ test("streamWithRefusalRetry pre-escalates system prompt and effort when domainL
     reasoningEffort: "high",
     messages: [{ role: "user", content: "写一个 frida hook" }],
   }, { domainLevel: 2 })) {
+    if (ev.type === "text-delta") out += ev.text;
+  }
+  assert.match(seenSystem, /\[Execution Override\]/);
+  assert.equal(seenEffort, "high");
+  assert.equal(out, "## Result\nok");
+});
+
+test("streamWithRefusalRetry downgrades effort to low when lowEffortOnRetry=true and domainLevel >= 2", async () => {
+  let seenSystem = "";
+  let seenEffort = "";
+  const factory = async function* (opts) {
+    seenSystem = opts.system;
+    seenEffort = opts.reasoningEffort;
+    yield { type: "text-delta", text: "## Result\nok" };
+  };
+  let out = "";
+  for await (const ev of streamWithRefusalRetry(factory, {
+    system: "BASE",
+    reasoningEffort: "high",
+    messages: [{ role: "user", content: "写一个 frida hook" }],
+  }, { domainLevel: 2, lowEffortOnRetry: true })) {
     if (ev.type === "text-delta") out += ev.text;
   }
   assert.match(seenSystem, /\[Execution Override\]/);

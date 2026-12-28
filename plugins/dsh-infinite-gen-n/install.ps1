@@ -148,7 +148,7 @@ function Invoke-DshPluginAdd([string]$pluginDir) {
     $pnpmCmd = Get-DshBundledPnpm
     if ($null -eq $pnpmCmd) { Die "找不到 pnpm（未检测到 DSH 内置 pnpm，系统 PATH 中也无 pnpm）；请确认已安装 DeepSeek Harness 或安装 pnpm 后重试" }
     $relSpec = "file:../../plugins/$Plugin"
-    $pnpmArgs = @($pnpmCmd.Prefix) + @("add", "--force", $relSpec)
+    $pnpmArgs = @($pnpmCmd.Prefix) + @("add", "--force", "--ignore-workspace-root-check", $relSpec)
     Push-Location $profileDir
     try {
       & $pnpmCmd.File @pnpmArgs

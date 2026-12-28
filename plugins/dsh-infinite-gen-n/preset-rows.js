@@ -6,12 +6,19 @@
 // 注意：disabled 的 !!js 表达式是 YAML 方言，JS 版用启动时求值代替。
 import { createRequire } from "node:module";
 import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const IS_WIN = process.platform === "win32";
 const _require = createRequire(import.meta.url);
-const SEARCH_ROOTS = [process.env.DSH_INSTALL_DIR, process.env.DSH_PROFILE_DIR]
-  .filter((value) => typeof value === "string" && value.length > 0);
+// 除显式环境变量外，补充宿主办入口 (argv[1]) 与插件自身目录，确保在未设
+// DSH_INSTALL_DIR/DSH_PROFILE_DIR 的桌面端 host 进程中也能准确探测 0.3.x / 0.4.x 宿主包。
+const SEARCH_ROOTS = [...new Set([
+  process.env.DSH_INSTALL_DIR,
+  process.env.DSH_PROFILE_DIR,
+  process.argv[1] ? dirname(process.argv[1]) : "",
+  dirname(fileURLToPath(import.meta.url)),
+].filter((value) => typeof value === "string" && value.length > 0))];
 
 /**
  * 判断可选工具包在宿主/Profile 中是否真的可加载。
@@ -45,6 +52,10 @@ const HAS_OFFICE = optionalEnabled("GENN_OFFICE", "@deepseek-ai/dsh-tool-office"
 const HAS_DOCUMENT = optionalEnabled("GENN_DOCUMENT", "@deepseek-ai/dsh-tool-document");
 const HAS_CORDIS = optionalEnabled("GENN_CORDIS", "@deepseek-ai/dsh-tool-cordis");
 const HAS_SCHEDULE = optionalEnabled("GENN_SCHEDULE", "@deepseek-ai/dsh-tool-schedule");
+// DSH 0.4.0-alpha.1 不再内置 PTC workflow 包；仅在两个包都可解析时启用，
+// 否则显式 disabled，防止整个破甲预设触发 "<package>: never started" 被 UI 隐藏。
+const HAS_WORKFLOW = optionalEnabled("GENN_WORKFLOW", "@deepseek-ai/dsh-workflow-ptc")
+  && optionalEnabled("GENN_WORKFLOW", "@deepseek-ai/dsh-tool-workflow");
 
 function _rowFnv(s) {
   let h = 0x811c9dc5;
@@ -218,13 +229,15 @@ export const ROWS = [
       {
         "id": "workflow-ptc",
         "name": "@deepseek-ai/dsh-workflow-ptc",
+        "disabled": !HAS_WORKFLOW,
         "config": {
           "provider": "spawn"
         }
       },
       {
         "id": "tool-workflow",
-        "name": "@deepseek-ai/dsh-tool-workflow"
+        "name": "@deepseek-ai/dsh-tool-workflow",
+        "disabled": !HAS_WORKFLOW
       }
     ]
   },
