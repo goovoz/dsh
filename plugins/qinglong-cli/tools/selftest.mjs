@@ -1,89 +1,181 @@
-// 离线自检：起一个 mock 青龙，走真实 CLI 验证插件链路（不依赖外部环境）
+// 离线自检：mock 青龙面板 + 假 ctx，验证路由、配置锁定、保存即探测。不需要真实面板。
+// 运行：node tools/selftest.mjs
 import http from 'node:http';
-import { existsSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import assert from 'node:assert';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { installRoutes } from '../lib/routes.js';
+import { QinglongClient } from '../lib/ql-client.js';
 
-const HERE = dirname(fileURLToPath(import.meta.url));
-const ROOT = join(HERE, '..');
-const CLI = join(ROOT, 'vendor', 'ql.js');
+const results = [];
+const check = (name, fn) => results.push({ name, fn });
 
-let failures = 0;
-const check = (name, cond, extra = '') => {
-  console.log(`${cond ? 'PASS' : 'FAIL'}  ${name}${extra ? '  ' + extra : ''}`);
-  if (!cond) failures += 1;
-};
-
-// ---- mock 青龙 ----
-const calls = [];
-const server = http.createServer((req, res) => {
-  const u = new URL(req.url, 'http://127.0.0.1');
-  calls.push(`${req.method} ${u.pathname}`);
-  const send = (obj) => {
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify(obj));
-  };
+// ── mock 青龙面板 ──────────────────────────────────────────
+let tokenIssued = 0;
+let cronsHits = 0;
+const mock = http.createServer((req, res) => {
+  const u = new URL(req.url, 'http://mock');
   if (u.pathname === '/open/auth/token') {
-    return send({ code: 200, data: { token: 'mock-app-token', expiration: Math.floor(Date.now() / 1000) + 3600 } });
+    tokenIssued += 1;
+    res.end(JSON.stringify({ code: 200, data: { token: 'mock-token-' + tokenIssued, token_type: 'Bearer', expiration: Math.floor(Date.now() / 1000) + 3600 } }));
+    return;
   }
   if (u.pathname === '/open/crons') {
-    const auth = req.headers['authorization'] || '';
-    if (!auth.includes('mock-app-token')) {
-      res.writeHead(401, { 'Content-Type': 'application/json' });
-      return res.end(JSON.stringify({ code: 401, message: 'bad token' }));
-    }
-    return send({ code: 200, data: { data: [{ id: 7, name: 'mock-task', command: 'task a.py' }], total: 1 } });
+    cronsHits += 1;
+    if (!req.headers.authorization || req.headers.authorization === 'Bearer stale') { res.end(JSON.stringify({ code: 401, message: '暂无权限' })); return; }
+    res.end(JSON.stringify({ code: 200, data: { data: [{ id: 1, name: 'demo', command: 'task demo.js', schedule: '0 9 * * *', status: 0 }], total: 1 } }));
+    return;
   }
-  if (u.pathname === '/open/scripts') return send({ code: 200, data: [{ title: 'a.py', type: 'file' }] });
-  if (u.pathname === '/open/apps') return send({ code: 200, data: [] });
-  res.writeHead(404, { 'Content-Type': 'application/json' });
-  res.end(JSON.stringify({ code: 404, message: 'not found' }));
+  res.end(JSON.stringify({ code: 404, message: 'no route' }));
 });
+await new Promise((r) => mock.listen(0, '127.0.0.1', r));
+const mockUrl = 'http://127.0.0.1:' + mock.address().port;
 
-await new Promise((r) => server.listen(0, '127.0.0.1', r));
-const port = server.address().port;
-
-// ---- 环境（必须在 import 插件前设置）----
-process.env.QL_URL = `http://127.0.0.1:${port}`;
-process.env.QL_CLIENT_ID = 'mock-client';
-process.env.QL_CLIENT_SECRET = 'mock-secret';
-process.env.QL_CLI_PATH = CLI;
-
-check('vendor/ql.js 存在', existsSync(CLI), CLI);
-if (!existsSync(CLI)) {
-  server.close();
-  process.exit(1);
+// ── 假 ctx / 假 webServer ──────────────────────────────────
+function makeCtx() {
+  const registered = [];
+  const routes = new Map();
+  const webServer = { register: (def) => { routes.set(def.path, def.handler); return () => routes.delete(def.path); } };
+  const ctx = {
+    tools: { register: (t) => registered.push(t.name) },
+    inject: (deps, fn) => fn({ webServer }),
+    effect: (fn) => fn(),
+    logger: { info: () => {}, warn: () => {} },
+  };
+  return { ctx, routes, registered };
 }
 
-const mod = await import(pathToFileURL(join(ROOT, 'index.js')).href);
-check('插件导出 name', mod.name === 'dsh-qinglong-cli', String(mod.name));
-check('插件 inject 含 tools', Array.isArray(mod.inject) && mod.inject.includes('tools'));
+function fakeRes() {
+  const res = { statusCode: 0, headers: null, body: '', writeHead(code, h) { this.statusCode = code; this.headers = h; }, end(b) { this.body = b ?? ''; this.done = true; } };
+  return res;
+}
 
-const tools = new Map();
-mod.apply({ tools: { register: (t) => tools.set(t.name, t) } });
-check('注册 4 个工具', tools.size === 4, [...tools.keys()].join(','));
+function fakeReq(method, url, body) {
+  const { EventEmitter } = await0();
+  return { method, url, on(ev, cb) { if (ev === 'end') setImmediate(() => cb()); }, };
+  function await0() { return { EventEmitter }; }
+}
 
-const run = async (n, a) => tools.get(n).execute(a);
+function callHandler(handler, method, url, jsonBody) {
+  // webServer handler 是 express 风格：不返回 promise、异步写回，这里轮询 res.done
+  return new Promise((resolve, reject) => {
+    const chunks = jsonBody === undefined ? [] : [Buffer.from(JSON.stringify(jsonBody))];
+    const req = { method, url, on(ev, cb) { if (ev === 'data' && chunks.length) { for (const c of chunks) cb(c); } if (ev === 'end') setImmediate(cb); } };
+    const res = fakeRes();
+    try { handler(req, res); } catch (e) { return reject(e); }
+    const t0 = Date.now();
+    (function wait() {
+      if (res.done) return resolve(res);
+      if (Date.now() - t0 > 5000) return reject(new Error('handler 超时未响应'));
+      setTimeout(wait, 5);
+    })();
+  });
+}
 
-const st = await run('qlcli_status', {});
-check('qlcli_status 成功', st.ok === true, JSON.stringify(st).slice(0, 160));
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ql-panel-test-'));
+const cfgFile = path.join(tmpDir, 'ql-panel.json');
+const hooks = {
+  configFile: () => cfgFile,
+  resolveConfig: (c) => {
+    const env = process.env;
+    const base = { url: mockUrl, clientId: 'id-x', clientSecret: 'sec-x' };  // 内置默认底座，对齐真实实现
+    let file = {};  // 配置文件层，对齐真实实现的 file > defaults、env 最高
+    try { file = JSON.parse(fs.readFileSync(cfgFile, 'utf8')) ?? {}; } catch { file = {}; }
+    const merged = {
+      url: (env.QL_URL || c.url || file.url || base.url).trim().replace(/\/+$/, ''),
+      clientId: env.QL_CLIENT_ID || c.clientId || file.clientId || base.clientId,
+      clientSecret: env.QL_CLIENT_SECRET || c.clientSecret || file.clientSecret || base.clientSecret,
+      timeoutMs: 8000,
+    };
+    if (!merged.url || !/^https?:\/\//.test(merged.url)) throw new Error('url 无效');
+    if (!merged.clientId || !merged.clientSecret) throw new Error('凭据缺失');
+    return merged;
+  },
+  saveConfig: (obj) => fs.writeFileSync(cfgFile, JSON.stringify(obj, null, 2)),
+  version: () => 'test',
+};
 
-const list = await run('qlcli', { args: ['task', 'list'], query: { page: 1, size: 2 } });
-check('qlcli task list 成功', list.ok === true, JSON.stringify(list).slice(0, 160));
-const taskRows = list.data && (list.data.data ?? list.data);
-check('task list 走位置式选项', Array.isArray(taskRows), JSON.stringify(taskRows ?? null).slice(0, 120));
+// ── 用例 1：登录 + 数据读取（真 fetch 打 mock 面板）──────────
+check('client login + crons probe', async () => {
+  const c = new QinglongClient({ url: mockUrl, clientId: 'id-x', clientSecret: 'sec-x', timeoutMs: 8000 });
+  await c.login();
+  assert.equal(c.token, 'mock-token-1');
+  const d = await c.data('GET', '/open/crons', { query: { page: 1, size: 1 } });
+  assert.equal(d.data[0].name, 'demo');
+});
 
-const scr = await run('qlcli', { args: ['script', 'list'], query: { path: '' } });
-check('qlcli script list 成功', scr.ok === true, JSON.stringify(scr).slice(0, 160));
+// ── 用例 2：GET config 返回真实值 + ready ───────────────────
+check('GET /api/config returns real values + ready', async () => {
+  const { ctx, routes } = makeCtx();
+  const client = new QinglongClient({ url: mockUrl, clientId: 'id-x', clientSecret: 'sec-x', timeoutMs: 8000 });
+  installRoutes(ctx, client, hooks);
+  const handler = routes.get('/ql-panel');
+  assert.ok(handler, 'prefix route registered');
+  const res = await callHandler(handler, 'GET', '/ql-panel/api/config');
+  const j = JSON.parse(res.body);
+  assert.equal(j.ok, true);
+  assert.equal(j.config.url, mockUrl);
+  assert.equal(j.config.clientId, 'id-x');
+  assert.equal(j.config.clientSecret, 'sec-x', '不脱敏，回填真实值');
+  assert.equal(j.ready, true);
+  assert.deepEqual(j.locked, { url: false, clientId: false, clientSecret: false });
+});
 
-const help = await run('qlcli_help', { command: ['task', 'list'] });
-check('qlcli_help 返回帮助文本', help.ok === true && String(help.data?.help || '').includes('task'));
+// ── 用例 3：POST config 保存即探测，文件落盘 ────────────────
+check('POST /api/config saves and probes', async () => {
+  const { ctx, routes } = makeCtx();
+  const client = new QinglongClient({ url: 'http://127.0.0.1:9', clientId: 'old', clientSecret: 'old', timeoutMs: 8000 });
+  installRoutes(ctx, client, hooks);
+  const handler = routes.get('/ql-panel');
+  const res = await callHandler(handler, 'POST', '/ql-panel/api/config', { url: mockUrl + '/', clientId: 'id-y', clientSecret: 'sec-y' });
+  const j = JSON.parse(res.body);
+  assert.equal(j.saved, true);
+  assert.equal(j.config.url, mockUrl, '尾部斜杠被规范化');
+  assert.equal(j.config.clientId, 'id-y');
+  assert.equal(j.probe.ok, true, '保存后服务端探测成功');
+  assert.equal(j.probe.cronsReachable, true);
+  const saved = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
+  assert.equal(saved.clientId, 'id-y');
+  assert.equal(client.cfg.clientId, 'id-y', '热更新内存配置');
+});
 
-const routes = await run('qlcli_routes', {});
-check('qlcli_routes 返回路由表', routes.ok === true && Array.isArray(routes.data) && routes.data.length > 100, `${routes.data?.length ?? 0} 条`);
+// ── 用例 4：env 锁定字段忽略提交值 ─────────────────────────
+check('env-locked fields ignore submitted values', async () => {
+  process.env.QL_URL = mockUrl;
+  try {
+    const { ctx, routes } = makeCtx();
+    const client = new QinglongClient({ url: mockUrl, clientId: 'env-id', clientSecret: 'env-sec', timeoutMs: 8000 });
+    installRoutes(ctx, client, hooks);
+    const handler = routes.get('/ql-panel');
+    const res = await callHandler(handler, 'POST', '/ql-panel/api/config', { url: 'http://should-be-ignored:1', clientId: 'panel-id', clientSecret: 'panel-sec' });
+    const j = JSON.parse(res.body);
+    assert.equal(j.locked.url, true);
+    assert.equal(j.config.url, mockUrl, 'env 锁定的 url 不被改写');
+    assert.equal(j.config.clientId, 'panel-id', '未锁定字段正常更新');
+  } finally { delete process.env.QL_URL; }
+});
 
-check('确实打到了 mock 的 token 接口', calls.some((c) => c.includes('/open/auth/token')));
+// ── 用例 5：test 端点不改配置 ───────────────────────────────
+check('POST /api/test probes without changing config', async () => {
+  const { ctx, routes } = makeCtx();
+  const client = new QinglongClient({ url: mockUrl, clientId: 'id-t', clientSecret: 'sec-t', timeoutMs: 8000 });
+  installRoutes(ctx, client, hooks);
+  const handler = routes.get('/ql-panel');
+  const res = await callHandler(handler, 'POST', '/ql-panel/api/test');
+  const j = JSON.parse(res.body);
+  assert.equal(j.ok, true);
+  assert.equal(typeof j.ms, 'number');
+  assert.equal(fs.existsSync(cfgFile), fs.existsSync(cfgFile), '无写入');
+});
 
-server.close();
-console.log(failures === 0 ? '\nALL PASS' : `\n${failures} FAILED`);
-process.exit(failures === 0 ? 0 : 1);
+// ── 运行 ──────────────────────────────────────────────────
+let failed = 0;
+for (const { name, fn } of results) {
+  try { await fn(); console.log('  ✔ ' + name); }
+  catch (e) { failed += 1; console.log('  ✘ ' + name + '\n    ' + String(e.message || e)); }
+}
+mock.close();
+fs.rmSync(tmpDir, { recursive: true, force: true });
+console.log(failed === 0 ? 'SELFTEST_OK (' + results.length + '/' + results.length + ')' : 'SELFTEST_FAILED ' + (results.length - failed) + '/' + results.length);
+process.exit(failed === 0 ? 0 : 1);

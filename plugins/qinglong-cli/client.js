@@ -1,400 +1,218 @@
-/* 青龙 CLI 插件 client half —— 侧边栏入口 + 设置面板
- *
- * Registers:
- *   1. sidebar.panellist — 「青龙」侧边栏入口（id 与 main 的 key 相同，宿主导航靠这个配对）
- *   2. main                — 设置页：qlUrl / clientId / clientSecret，保存即生效
- *
- * 数据全部走服务端插件注册的 HTTP 路由：
- *   GET  /qinglong/config  读取当前配置（真实值，不脱敏）
- *   POST /qinglong/config  保存并即时生效（会顺带做一次连通性探测）
- *   POST /qinglong/test    仅测试连接
- */
-window.__ModuleLoader__.load({
-  id: "dsh-qinglong-cli",
-  factory: (require) => {
-    var module = { exports: {} };
-    var exports = module.exports;
-    Object.defineProperty(exports, Symbol.toStringTag, { value: "Module" });
+/* dsh-ql-panel 侧边栏面板（web 半区）：青龙面板地址 / Client ID / Client Secret 设置 + 连通测试。
+   v1.1.0：locked 环境变量锁定标记、保存即探测（服务端单次返回）、ready 状态。
+   与宿主半区经同源 /ql-panel/api/* 通信，凭据不出本机。 */
+(() => {
+  try {
+    window.__ModuleLoader__.load({
+      id: "dsh-ql-panel",
+      factory: (require) => {
+        var react = require("react");
+        var el = react.createElement;
+        var useState = react.useState;
+        var useEffect = react.useEffect;
+        var useCallback = react.useCallback;
 
-    var react = require("react");
+        var PANEL_ID = "ql-panel-view";
+        var TAB_LABEL = "青龙面板";
+        var API = "/ql-panel/api";
+        var ENV_NAMES = { url: "QL_URL", clientId: "QL_CLIENT_ID", clientSecret: "QL_CLIENT_SECRET" };
 
-    var inject = ["slots", "locale"];
+        var S = {
+          wrap: { display: "flex", flexDirection: "column", gap: 14, padding: 18, height: "100%", overflow: "auto", boxSizing: "border-box", fontFamily: "inherit", fontSize: 13.5, color: "var(--dsw-alias-label-primary, #1f2328)" },
+          card: { border: "1px solid var(--dsw-alias-border-l1, #d0d7de)", borderRadius: 12, padding: 16, background: "var(--dsw-alias-bg-layer-1, #ffffff)" },
+          h1: { margin: "0 0 2px", fontSize: 16, fontWeight: 700, display: "flex", alignItems: "center", gap: 8 },
+          badge: { fontSize: 11.5, padding: "2px 8px", borderRadius: 999, border: "1px solid var(--dsw-alias-state-success-primary, #16a34a)", color: "var(--dsw-alias-state-success-primary, #16a34a)", background: "rgba(34,197,94,0.10)", fontWeight: 600 },
+          badgeOff: { fontSize: 11.5, padding: "2px 8px", borderRadius: 999, border: "1px solid var(--dsw-alias-border-l2, #8b949e)", color: "var(--dsw-alias-label-secondary, #57606a)" },
+          sub: { margin: 0, fontSize: 12.5, color: "var(--dsw-alias-label-secondary, #57606a)", lineHeight: 1.55 },
+          label: { display: "flex", justifyContent: "space-between", alignItems: "baseline", fontSize: 13, fontWeight: 500, color: "var(--dsw-alias-label-primary, #1f2328)", margin: "10px 0 4px" },
+          lockHint: { fontSize: 11.5, fontWeight: 400, color: "var(--dsw-alias-state-warn-primary, #9a6700)" },
+          input: { width: "100%", boxSizing: "border-box", padding: "8px 10px", borderRadius: 8, border: "1px solid var(--dsw-alias-border-l2, #8b949e)", background: "var(--dsw-alias-bg-layer-2, #f6f8fa)", color: "var(--dsw-alias-label-primary, #1f2328)", fontSize: 14, fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace", outline: "none" },
+          inputLocked: { color: "var(--dsw-alias-label-secondary, #57606a)", opacity: 0.75, cursor: "not-allowed" },
+          row: { display: "flex", gap: 8, marginTop: 14, flexWrap: "wrap" },
+          btn: { padding: "8px 14px", borderRadius: 8, border: "1px solid var(--dsw-alias-border-l2, #8b949e)", background: "var(--dsw-alias-bg-layer-2, #f6f8fa)", color: "var(--dsw-alias-label-primary, #1f2328)", fontSize: 13.5, fontWeight: 500, cursor: "pointer" },
+          btnDisabled: { opacity: 0.55, cursor: "not-allowed" },
+          btnPrimary: { background: "var(--dsw-alias-brand-primary, #2563eb)", borderColor: "var(--dsw-alias-brand-primary, #2563eb)", color: "#ffffff" },
+          status: { marginTop: 12, padding: "10px 12px", borderRadius: 8, fontSize: 13, lineHeight: 1.6, whiteSpace: "pre-wrap", wordBreak: "break-all" },
+          ok: { background: "rgba(34,197,94,0.12)", border: "1px solid var(--dsw-alias-state-success-primary, #16a34a)", color: "var(--dsw-alias-state-success-primary, #15803d)" },
+          fail: { background: "rgba(239,68,68,0.10)", border: "1px solid var(--dsw-alias-state-error-primary, #dc2626)", color: "var(--dsw-alias-state-error-primary, #b91c1c)" },
+          busy: { background: "rgba(37,99,235,0.10)", border: "1px solid var(--dsw-alias-brand-primary, #2563eb)", color: "var(--dsw-alias-brand-primary, #1d4ed8)" },
+          mono: { fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace", fontSize: 12, color: "var(--dsw-alias-label-secondary, #57606a)", marginTop: 8, whiteSpace: "pre-wrap", wordBreak: "break-all" },
+        };
 
-    var PANEL_ID = "qinglong";
-    var PANEL_LABEL = "青龙";
-    var VERSION = "0.1.0";
+        function fmtExp(sec) {
+          if (!sec) return "—";
+          try { return new Date(sec * 1000).toLocaleString(); } catch { return String(sec); }
+        }
 
-    var S = {
-      page: {
-        padding: "18px 22px",
-        maxWidth: "760px",
-        fontFamily: "inherit",
-        fontSize: "13px",
-        lineHeight: 1.6,
-      },
-      header: { display: "flex", alignItems: "baseline", gap: "10px", marginBottom: "4px" },
-      title: { fontSize: "18px", fontWeight: 600, margin: 0 },
-      ver: { fontSize: "11px", opacity: 0.55 },
-      desc: { margin: "2px 0 16px", opacity: 0.65, fontSize: "12px" },
-      card: {
-        border: "1px solid rgba(128,128,128,.28)",
-        borderRadius: "10px",
-        padding: "14px 16px",
-        marginBottom: "14px",
-      },
-      field: { marginBottom: "12px" },
-      label: { display: "block", fontSize: "12px", opacity: 0.75, marginBottom: "4px" },
-      hint: { fontSize: "11px", opacity: 0.55, marginTop: "3px" },
-      input: {
-        width: "100%",
-        boxSizing: "border-box",
-        padding: "7px 9px",
-        borderRadius: "7px",
-        border: "1px solid rgba(128,128,128,.35)",
-        background: "transparent",
-        color: "inherit",
-        fontFamily: "ui-monospace, Consolas, monospace",
-        fontSize: "12px",
-        outline: "none",
-      },
-      row: { display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" },
-      btn: {
-        padding: "6px 14px",
-        borderRadius: "7px",
-        border: "1px solid rgba(128,128,128,.35)",
-        background: "rgba(128,128,128,.10)",
-        color: "inherit",
-        fontSize: "12px",
-        cursor: "pointer",
-      },
-      btnPrimary: {
-        padding: "6px 14px",
-        borderRadius: "7px",
-        border: "1px solid rgba(78,161,255,.55)",
-        background: "rgba(78,161,255,.16)",
-        color: "inherit",
-        fontSize: "12px",
-        cursor: "pointer",
-      },
-      ok: { color: "#2f9e44", fontSize: "12px" },
-      warn: { color: "#e3a008", fontSize: "12px" },
-      err: { color: "#e03131", fontSize: "12px" },
-      dim: { opacity: 0.55, fontSize: "11px" },
-      badge: {
-        display: "inline-block",
-        padding: "1px 7px",
-        borderRadius: "10px",
-        border: "1px solid rgba(128,128,128,.35)",
-        fontSize: "11px",
-        marginLeft: "6px",
-      },
-    };
+        function fmtRemain(sec) {
+          var ms = sec * 1000 - Date.now();
+          if (!(ms > 0)) return "，已过期";
+          var day = Math.floor(ms / 86400000);
+          var hour = Math.floor((ms % 86400000) / 3600000);
+          if (day >= 1) return "，剩余 " + day + " 天 " + hour + " 小时";
+          var min = Math.max(1, Math.floor(ms / 60000));
+          return "，剩余 " + min + " 分钟";
+        }
 
-    function Icon() {
-      return react.createElement(
-        "span",
-        { style: { display: "flex", alignItems: "center", justifyContent: "center", width: "16px", height: "16px" } },
-        "🐉"
-      );
-    }
+        async function api(path, opts) {
+          var r = await fetch(API + path, Object.assign({ headers: { "content-type": "application/json" } }, opts || {}));
+          var j = null;
+          try { j = await r.json(); } catch { j = { ok: false, error: "HTTP " + r.status }; }
+          if (!r.ok && j && !j.error) j.error = "HTTP " + r.status;
+          return j;
+        }
 
-    async function api(path, init) {
-      var res = await fetch(path, init);
-      var text = await res.text();
-      var data;
-      try {
-        data = text ? JSON.parse(text) : {};
-      } catch (e) {
-        data = { ok: false, error: "响应不是 JSON：" + text.slice(0, 120) };
-      }
-      if (!res.ok && data.ok === undefined) data.ok = false;
-      return data;
-    }
+        function StatusLine(props) {
+          var st = props.st;
+          if (!st || st.kind === "idle") return null;
+          var cls = st.kind === "ok" ? S.ok : st.kind === "fail" ? S.fail : S.busy;
+          return el("div", { style: Object.assign({}, S.status, cls) }, st.text);
+        }
 
-    function Field(props) {
-      return react.createElement(
-        "div",
-        { style: S.field },
-        react.createElement("label", { style: S.label }, props.label),
-        react.createElement("input", {
-          style: S.input,
-          value: props.value,
-          placeholder: props.placeholder || "",
-          spellCheck: false,
-          autoComplete: "off",
-          onKeyDown: props.onKeyDown,
-          onChange: function (e) {
-            props.onChange(e.target.value);
-          },
-        }),
-        props.hint ? react.createElement("div", { style: S.hint }, props.hint) : null
-      );
-    }
+        function Field(props) {
+          var locked = props.locked;
+          return el("div", null,
+            el("label", { style: S.label },
+              el("span", null, props.title),
+              locked ? el("span", { style: S.lockHint }, "已被环境变量固定（" + ENV_NAMES[props.name] + "）") : null,
+            ),
+            el("input", {
+              style: locked ? Object.assign({}, S.input, S.inputLocked) : S.input,
+              type: props.secret ? "password" : "text",
+              value: props.value,
+              placeholder: props.placeholder,
+              disabled: locked,
+              onChange: function (e) { props.onChange(e.target.value); },
+            }),
+          );
+        }
 
-    function SettingsPage() {
-      var state = react.useState(null); // 服务端返回的完整状态
-      var info = state[0];
-      var setInfo = state[1];
+        function QlPanel() {
+          var cfgState = useState({ url: "", clientId: "", clientSecret: "" });
+          var lockState = useState({ url: false, clientId: false, clientSecret: false });
+          var stState = useState(null);
+          var busyState = useState(false);
+          var tokState = useState(null);
+          var metaState = useState({ configFile: "", ready: false });
+          var cfg = cfgState[0], setCfg = cfgState[1];
+          var locked = lockState[0], setLocked = lockState[1];
+          var st = stState[0], setSt = stState[1];
+          var busy = busyState[0], setBusy = busyState[1];
+          var token = tokState[0], setTok = tokState[1];
+          var meta = metaState[0], setMeta = metaState[1];
 
-      var form = react.useState({ qlUrl: "", clientId: "", clientSecret: "" });
-      var f = form[0];
-      var setF = form[1];
+          var refresh = useCallback(function () {
+            api("/config").then(function (j) {
+              if (j && j.ok && j.config) {
+                setCfg({ url: j.config.url || "", clientId: j.config.clientId || "", clientSecret: j.config.clientSecret || "" });
+                setLocked(j.locked || { url: false, clientId: false, clientSecret: false });
+                setMeta({ configFile: j.configFile || "", ready: Boolean(j.ready) });
+              }
+            }).catch(function (e) { setSt({ kind: "fail", text: "读取配置失败: " + e }); });
+            api("/status").then(function (j) { if (j && j.ok) setTok(j); }).catch(function () {});
+          }, []);
+          useEffect(refresh, [refresh]);
 
-      var busy = react.useState("");
-      var busyKind = busy[0];
-      var setBusy = busy[1];
-
-      var note = react.useState(null); // {kind:'ok'|'err', text}
-      var msg = note[0];
-      var setMsg = note[1];
-
-      var load = react.useCallback(function () {
-        return api("/qinglong/config")
-          .then(function (d) {
-            setInfo(d);
-            if (d && d.settings) {
-              setF({
-                qlUrl: d.settings.qlUrl || "",
-                clientId: d.settings.clientId || "",
-                clientSecret: d.settings.clientSecret || "",
-              });
+          var applyProbe = useCallback(function (pr) {
+            if (pr && pr.ok) {
+              setSt({ kind: "ok", text: "✔ 连接成功\n耗时: " + pr.ms + " ms\ntoken 有效期至: " + fmtExp(pr.expiration) + "\n任务接口: " + (pr.cronsReachable ? "可达" : "不可达（可能缺 crons 权限）") });
+            } else {
+              setSt({ kind: "fail", text: "✘ 连接失败\n" + ((pr && pr.message) || "未知错误") });
             }
-            if (!d || d.ok === false) {
-              setMsg({ kind: "err", text: "读取配置失败：" + ((d && (d.error || d.message)) || "未知错误") });
-            }
-            return d;
-          })
-          .catch(function (e) {
-            setMsg({ kind: "err", text: "读取配置失败：" + String(e.message || e) });
-          });
-      }, []);
+          }, []);
 
-      react.useEffect(function () {
-        load();
-      }, [load]);
+          var doSave = useCallback(function () {
+            if (!/^https?:\/\//.test((cfg.url || "").trim())) { setSt({ kind: "fail", text: "✘ 面板地址需以 http:// 或 https:// 开头" }); return; }
+            if (!cfg.clientId.trim() || !cfg.clientSecret.trim()) { setSt({ kind: "fail", text: "✘ Client ID 与 Client Secret 不能为空" }); return; }
+            setBusy(true); setSt({ kind: "busy", text: "正在保存并连接 " + cfg.url + " …" });
+            api("/config", { method: "POST", body: JSON.stringify(cfg) }).then(function (j) {
+              if (j && j.ok) {
+                setCfg({ url: j.config.url, clientId: j.config.clientId, clientSecret: j.config.clientSecret });
+                setLocked(j.locked || {});
+                setMeta({ configFile: j.configFile || meta.configFile, ready: Boolean(j.ready) });
+                applyProbe(j.probe);
+              } else {
+                setSt({ kind: "fail", text: "✘ 保存失败: " + ((j && j.error) || "未知错误") });
+              }
+              return api("/status");
+            }).then(function (j) { if (j && j.ok) setTok(j); setBusy(false); }).catch(function (e) {
+              setBusy(false); setSt({ kind: "fail", text: "✘ 保存异常: " + e });
+            });
+          }, [cfg, meta, applyProbe]);
 
-      function save() {
-        setBusy("save");
-        setMsg(null);
-        api("/qinglong/config", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(f),
-        })
-          .then(function (d) {
-            if (d && d.settings) {
-              setInfo(d);
-              setF({
-                qlUrl: d.settings.qlUrl || "",
-                clientId: d.settings.clientId || "",
-                clientSecret: d.settings.clientSecret || "",
-              });
-            }
-            if (d && d.saved) {
-              var p = d.probe || {};
-              setMsg(
-                p.ok
-                  ? { kind: "ok", text: "已保存并生效 · " + (p.message || "连接成功") + (p.ms ? "（" + p.ms + "ms）" : "") }
-                  : { kind: "err", text: "已保存，但连通性检查失败：" + (p.message || "未知原因") }
+          var doTest = useCallback(function () {
+            setBusy(true); setSt({ kind: "busy", text: "正在连接 " + cfg.url + " …" });
+            api("/test", { method: "POST" }).then(function (j) {
+              applyProbe(j);
+              return api("/status");
+            }).then(function (j) { if (j && j.ok) setTok(j); setBusy(false); }).catch(function (e) {
+              setBusy(false); setSt({ kind: "fail", text: "✘ 请求异常: " + e });
+            });
+          }, [cfg, applyProbe]);
+
+          return el("div", { style: S.wrap },
+            el("div", { style: S.card },
+              el("h1", { style: S.h1 },
+                "青龙面板",
+                el("span", { style: meta.ready ? S.badge : S.badgeOff }, meta.ready ? "已配置" : "未配置"),
+              ),
+              el("p", { style: S.sub }, "设置面板地址与应用凭据；保存后立即生效并探测连通，模型工具与面板共用同一配置。"),
+
+              el(Field, { name: "url", title: "面板地址（IP + 端口）", value: cfg.url, locked: locked.url, placeholder: "http://172.20.0.9:5700", onChange: function (v) { setCfg(Object.assign({}, cfg, { url: v })); } }),
+              el(Field, { name: "clientId", title: "Client ID", value: cfg.clientId, locked: locked.clientId, placeholder: "面板「应用设置」中的 Client ID", onChange: function (v) { setCfg(Object.assign({}, cfg, { clientId: v })); } }),
+              el(Field, { name: "clientSecret", title: "Client Secret", value: cfg.clientSecret, locked: locked.clientSecret, secret: true, placeholder: "面板「应用设置」中的 Client Secret", onChange: function (v) { setCfg(Object.assign({}, cfg, { clientSecret: v })); } }),
+
+              el("div", { style: S.row },
+                el("button", { style: Object.assign({}, S.btn, S.btnPrimary, busy ? S.btnDisabled : null), disabled: busy, onClick: doSave }, busy ? "处理中…" : "保存并测试"),
+                el("button", { style: Object.assign({}, S.btn, busy ? S.btnDisabled : null), disabled: busy, onClick: doTest }, "测试连接"),
+                el("button", { style: Object.assign({}, S.btn, busy ? S.btnDisabled : null), disabled: busy, onClick: refresh }, "重新加载"),
+              ),
+
+              el(StatusLine, { st: st }),
+
+              el("div", { style: S.mono },
+                "token: " + (token && token.hasToken ? "已持有（有效期至 " + fmtExp(token.expiration) + fmtRemain(token.expiration) + "）" : "未获取") +
+                (token && token.url ? "\n面板: " + token.url : "") +
+                (meta.configFile ? "\n配置文件: " + meta.configFile : "")
+              ),
+            ),
+          );
+        }
+
+        function apply(ctx) {
+          try {
+            ctx.slots.inject("sidebar.panellist", function () {
+              return ctx.slots.register(
+                { name: "sidebar.panellist", id: PANEL_ID, order: 56, label: function () { return TAB_LABEL; } },
+                function () {
+                  return el("svg", { width: 16, height: 16, viewBox: "0 0 16 16", fill: "currentColor" },
+                    el("path", { d: "M1.5 2h13v3.2h-1.4V3.4H8.7v9.2h2.6V14H4.7v-1.4h2.6V3.4H2.9v1.8H1.5V2z" }),
+                    el("path", { d: "M10.6 6h3.9v1.4h-2.5v4.2h2.5V13h-3.9V6z" })
+                  );
+                }
               );
-            } else {
-              setMsg({ kind: "err", text: "保存失败：" + ((d && (d.error || d.message)) || "未知错误") });
-            }
-          })
-          .catch(function (e) {
-            setMsg({ kind: "err", text: "保存失败：" + String(e.message || e) });
-          })
-          .finally(function () {
-            setBusy("");
-          });
-      }
-
-      function test() {
-        setBusy("test");
-        setMsg(null);
-        api("/qinglong/test", { method: "POST" })
-          .then(function (d) {
-            if (d && d.ok) {
-              setMsg({
-                kind: "ok",
-                text: "连接成功 · via " + d.via + " · " + (d.ms || "-") + "ms" + (d.total !== undefined ? " · 任务数 " + d.total : ""),
+            });
+          } catch (e) { try { console.warn("[ql-panel] sidebar slot:", e); } catch {} }
+          try {
+            ctx.slots.inject("main", function () {
+              return ctx.slots.register({ name: "main", key: PANEL_ID }, function (props) {
+                return el(QlPanel, props);
               });
-            } else {
-              setMsg({ kind: "err", text: "连接失败：" + ((d && d.message) || "未知原因") });
-            }
-          })
-          .catch(function (e) {
-            setMsg({ kind: "err", text: "连接失败：" + String(e.message || e) });
-          })
-          .finally(function () {
-            setBusy("");
-          });
-      }
-
-      var locked = (info && info.locked) || {};
-      var filled = Boolean(f.qlUrl && f.clientId && f.clientSecret);
-      // 三态：没填 / 填了没保存 / 已保存可用。原来只用服务端 ready，会让人误以为输入框里的值无效
-      var statusText = !filled ? "未填写" : info && info.ready ? "已配置" : "未保存";
-      var statusStyle = !filled ? S.dim : info && info.ready ? S.ok : S.warn;
-      var loadFailed = info && info.ok === false;
-      var lockHint = function (key) {
-        return locked[key] ? "已被环境变量固定，面板改动不会覆盖它" : "";
-      };
-
-      var onEnter = function (e) {
-        if (e.key === "Enter" && !busy) {
-          e.preventDefault();
-          save();
+            });
+          } catch (e) { try { console.warn("[ql-panel] main slot:", e); } catch {} }
         }
-      };
 
-      return react.createElement(
-        "div",
-        { style: S.page },
-        react.createElement(
-          "div",
-          { style: S.header },
-          react.createElement("h2", { style: S.title }, "青龙"),
-          react.createElement("span", { style: S.ver }, "v" + VERSION)
-        ),
-        react.createElement(
-          "p",
-          { style: S.desc },
-          "填面板地址与应用凭据，保存后立即生效。凭据只写入本机配置文件，供 DSH 工具 qlcli 使用。"
-        ),
+        var module = { exports: {} };
+        var exports = module.exports;
+        Object.defineProperty(exports, Symbol.toStringTag, { value: "Module" });
 
-        loadFailed
-          ? react.createElement(
-              "div",
-              { style: { ...S.card, borderColor: "rgba(224,49,49,.5)" } },
-              react.createElement("div", { style: S.err }, "读取配置失败：" + ((info && (info.error || info.message)) || "接口无响应")),
-              react.createElement(
-                "div",
-                { style: S.hint },
-                "常见原因：服务端插件未加载（/qinglong/config 404）。重启 DSH 后重试。"
-              )
-            )
-          : null,
-
-        react.createElement(
-          "div",
-          { style: S.card },
-          react.createElement(Field, {
-            label: "面板地址（QL_URL）",
-            value: f.qlUrl,
-            placeholder: "http://qinglong.example.com:5700",
-            hint:
-              "不要带 /open。挂反向代理子路径时写完整根地址，例如 https://example.com/ql" +
-              (lockHint("qlUrl") ? " · " + lockHint("qlUrl") : ""),
-            onKeyDown: onEnter,
-            onChange: function (v) {
-              setF({ qlUrl: v, clientId: f.clientId, clientSecret: f.clientSecret });
-            },
-          }),
-          react.createElement(Field, {
-            label: "Client ID",
-            value: f.clientId,
-            placeholder: "面板 → 系统设置 → 应用设置 里创建",
-            hint: lockHint("clientId"),
-            onKeyDown: onEnter,
-            onChange: function (v) {
-              setF({ qlUrl: f.qlUrl, clientId: v, clientSecret: f.clientSecret });
-            },
-          }),
-          react.createElement(Field, {
-            label: "Client Secret",
-            value: f.clientSecret,
-            placeholder: "与 Client ID 成对的应用密钥",
-            hint: lockHint("clientSecret"),
-            onKeyDown: onEnter,
-            onChange: function (v) {
-              setF({ qlUrl: f.qlUrl, clientId: f.clientId, clientSecret: v });
-            },
-          }),
-          react.createElement(
-            "div",
-            { style: S.row },
-            react.createElement(
-              "button",
-              { style: S.btnPrimary, disabled: busyKind !== "" || !filled, onClick: save, type: "button" },
-              busyKind === "save" ? "保存中…" : "保存并生效"
-            ),
-            react.createElement(
-              "button",
-              { style: S.btn, disabled: busyKind !== "" || !filled, onClick: test, type: "button" },
-              busyKind === "test" ? "测试中…" : "测试连接"
-            ),
-            react.createElement("button", { style: S.btn, disabled: busyKind !== "", onClick: load, type: "button" }, "重新读取"),
-            react.createElement("span", { style: statusStyle }, statusText)
-          ),
-          react.createElement(
-            "div",
-            { style: S.hint },
-            "输入框里按 Enter 也能保存。若按钮点不动，多半是页面上还有 DSH 的弹层（Preview Notice 等）盖着，先点它的 Continue 或刷新页面。"
-          ),
-          msg ? react.createElement("div", { style: msg.kind === "ok" ? S.ok : S.err }, msg.text) : null
-        ),
-
-        info && info.settingsFile
-          ? react.createElement(
-              "div",
-              { style: S.card },
-              react.createElement("div", { style: S.label }, "配置文件"),
-              react.createElement("div", { style: S.input, readOnly: true }, info.settingsFile),
-              react.createElement(
-                "div",
-                { style: S.hint },
-                "面板保存会写入这个文件（0600）。若同名项已由环境变量提供，环境变量优先。"
-              )
-            )
-          : null,
-
-        react.createElement(
-          "div",
-          { style: S.dim },
-          "工具：qlcli / qlcli_help / qlcli_routes / qlcli_status —— 覆盖青龙 148 条 OpenAPI 路由。"
-        )
-      );
-    }
-
-    function apply(ctx) {
-      function diag(label, e) {
-        try {
-          window.__dshQinglongDiag = window.__dshQinglongDiag || [];
-          window.__dshQinglongDiag.push({ label: label, message: String((e && e.message) || e) });
-        } catch (err) {
-          /* 非浏览器 */
-        }
-      }
-
-      try {
-        ctx.effect(function () {
-          return ctx.locale.register("qinglong", { zh: { panel: PANEL_LABEL }, en: { panel: "QingLong" } });
-        }, "qinglong-cli: locale");
-      } catch (e) {
-        diag("locale", e);
-      }
-
-      try {
-        ctx.slots.inject("main", function () {
-          return ctx.slots.register({ name: "main", key: PANEL_ID, label: PANEL_LABEL }, SettingsPage);
-        });
-      } catch (e) {
-        diag("main", e);
-      }
-
-      try {
-        ctx.slots.inject("sidebar.panellist", function () {
-          return ctx.slots.register({ name: "sidebar.panellist", id: PANEL_ID, order: 6, label: PANEL_LABEL }, Icon);
-        });
-      } catch (e) {
-        diag("sidebar", e);
-      }
-    }
-
-    exports.name = "dsh-qinglong-cli";
-    exports.inject = inject;
-    exports.apply = apply;
-    return module.exports;
-  },
-});
+        exports.name = "dsh-ql-panel";
+        exports.inject = ["slots"];
+        exports.apply = apply;
+        return module.exports;
+      },
+    });
+  } catch (e) {
+    try { console.error("[ql-panel] client load failed:", e); } catch {}
+  }
+})();

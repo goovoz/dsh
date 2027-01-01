@@ -1,7 +1,9 @@
-# dsh-qinglong-cli bundle patch
-#
-# 挂插件本体到 profile。容器场景由 dsh-install.sh 追加同一份配置（用 profile 内的相对路径），
-# 桌面场景可以直接靠这一份（name 走 npm 包名解析）。
+# dsh-ql-panel bundle patch: 注册宿主半区（Cordis 插件：36 个 ql_* 工具）。
+# 无 client 半区、无系统提示注入。
 - insert:
-    - id: qinglong-cli
-      name: dsh-qinglong-cli
+    - id: dsh-ql-panel
+      name: dsh-ql-panel
+      config:
+        url: http://172.20.0.9:5700
+        clientId: QP7F2-O18lfh
+        clientSecret: _YXVocPhRnodj50cVDKNjjFj

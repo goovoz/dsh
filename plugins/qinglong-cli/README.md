@@ -1,130 +1,83 @@
-# dsh-qinglong-cli
+# dsh-ql-panel v1.1.0 —— 青龙面板 DSH 插件（侧边栏交互面板版）
 
-把青龙面板（[qinglong](https://github.com/whyour/qinglong)）接成 DSH 原生工具。封装的是官方 npm 包 `@whyour/qinglong-cli`，覆盖面板全部 148 条 OpenAPI 路由。
+把 [青龙面板](https://qinglong.online) 的 OpenAPI 接入 DSH：模型可直接查看/创建/运行定时任务、管理环境变量、读写脚本、查日志、管订阅与依赖，命令组与官方远程 CLI（`@whyour/qinglong-cli`，`ql task/env/script/log/subscription/dependency/api`）一一对应。
 
-## 为什么需要这层封装
+## 工具面（36 个，`ql_` 前缀）
 
-官方 CLI 有两个直接拿来做集成会卡住的地方，插件把它们都消化掉了：
-
-| 约束 | 官方行为 | 插件做法 |
+| 命令组 | 工具 | 对应 OpenAPI |
 |---|---|---|
-| 传输 | 只接受 HTTPS 或**回环** HTTP，`http://192.168.x.x:5700` 直接报「远程认证需要 HTTPS；HTTP 仅允许回环地址」 | 在 `127.0.0.1:随机端口` 起双向转发（https 上游用 TLS 握手），注入 `QL_URL=http://127.0.0.1:<port><前缀>` |
-| 反代子路径 | `QL_URL` 允许带路径前缀（如 `https://host/ql`），CLI 会把它拼在 `/open/*` 前面 | 转发时保留 `URL.pathname`，中转地址是 `http://127.0.0.1:<port>/ql` |
-| 参数代际 | 新命令吃 `--query/--data/--timeout`，旧命令只吃 `--page/--size` 这类位置式选项 | 先跑 `ql <cmd> --help` 缓存选项集，再决定 `query` 转成 `--query <json>` 还是展开成 `--key value` |
-| 凭据 | `ql login` 是交互式，且会把凭据写盘 | 插件自己用 Client ID/Secret 换 `/open/auth/token`，内存缓存、按 expiration 刷新，不落盘 |
+| 认证/配置 | `ql_status` `ql_login` `ql_config` | `/open/auth/token` `/open/system` |
 
-## 工具
+> 与本仓库另一版 `dsh-qinglong-cli`（vendor 官方 CLI + 回环中转 + 4 个通用工具）的关系：那一版为绕过官方 CLI「仅 HTTPS/回环」的传输限制而生；本插件直连面板 HTTP/HTTPS，无中转层，`ql_api` 已覆盖任意 `/open/*` 路由，二选一安装即可。本插件的侧边栏面板吸收了那一版的 locked/ready/保存即探测语义。
+| 任务 | `ql_task_list` `ql_task_get` `ql_task_create` `ql_task_update` `ql_task_delete` `ql_task_run` `ql_task_stop` `ql_task_set` `ql_task_logs` `ql_task_preview` | `/open/crons*` |
+| 环境变量 | `ql_env_list` `ql_env_get` `ql_env_create` `ql_env_update` `ql_env_delete` `ql_env_set` | `/open/envs*` |
+| 脚本 | `ql_script_tree` `ql_script_get` `ql_script_save` `ql_script_delete` `ql_script_rename` `ql_script_run` | `/open/scripts*` |
+| 日志 | `ql_log_tree` `ql_log_get` `ql_log_delete` | `/open/logs*` |
+| 订阅 | `ql_sub_list` `ql_sub_get` `ql_sub_run` `ql_sub_stop` `ql_sub_set` `ql_sub_logs` | `/open/subscriptions*` |
+| 依赖 | `ql_dep_list` `ql_dep_get` `ql_dep_create` `ql_dep_delete` | `/open/dependencies*` |
+| 系统/通用 | `ql_system_log` `ql_api` | `/open/system/log` + 任意 `/open/*` |
 
-| 工具 | 作用 |
-|---|---|
-| `qlcli` | 执行任意子命令：`{args:["task","list"], query:{page:1,size:5}}` |
-| `qlcli_help` | 看命令树或某个子命令的选项 |
-| `qlcli_routes` | 拉全量路由表（约 148 条），确认操作对应哪个命令 |
-| `qlcli_status` | `ql auth status`，连通性与权限自检 |
-
-## 侧边栏面板
-
-插件带客户端半体（`client.js`），在 DSH 侧边栏注册「**青龙**」入口。点开是设置页：
-
-- 三个字段：`面板地址`、`Client ID`、`Client Secret`，**回填并显示真实值**（不脱敏，便于核对）
-- 「保存并生效」：写入配置文件 → 立刻重建 token/中转 → 顺带跑一次连通性探测，结果直接显示
-- 「测试连接」「重新读取」
-- 显示配置文件路径；若某项由环境变量提供，会标注「已被环境变量固定」
-
-背后是服务端注册的两条路由：
-
-| 方法 | 路径 | 说明 |
-|---|---|---|
-| GET | `/qinglong/config` | 返回 `settings`（真实值）、`locked`（哪些被 env 固定）、`settingsFile`、`ready` |
-| POST | `/qinglong/config` | 保存 `{qlUrl, clientId, clientSecret}` → 落盘 0600 → 立即生效 → 返回 `saved` + `probe` |
-| POST | `/qinglong/test` | 只测试连接，不改配置 |
-
-保存后不需要重启 DSH：`resetRuntime()` 会丢掉缓存的 relay 与 token，下一次工具调用自动用新配置。
+`ql_task_run` 支持 `wait: true`：轮询任务状态直到结束并回传最新日志。`ql_api` 是 CLI `ql api request` 的等价物，仅放行 `/open/` 前缀。
 
 ## 配置
 
-配置文件（面板保存就写这里）：
+优先级：`apply` 显式 config > 环境变量（`QL_URL` / `QL_CLIENT_ID` / `QL_CLIENT_SECRET`）> 配置文件 `~/.dsh/ql-panel.json` > 内置默认。
 
-- `$DSH_HOME/ql-cli.json`（容器里是 `/data/dsh/ql-cli.json`）
-- `~/.dsh/qinglong-cli.json`（桌面）
-- `QINGLONG_CLI_CONFIG` 指定的任意路径
+内置默认即本机面板：
 
-环境变量优先级更高（面板会标注 locked）：
+```json
+{
+  "url": "http://172.20.0.9:5700",
+  "clientId": "QP7F2-O18lfh",
+  "clientSecret": "_YXVocPhRnodj50cVDKNjjFj"
+}
+```
 
-| 变量 | 说明 |
-|---|---|
-| `QL_URL` | 面板根地址，例如 `http://<面板IP或域名>:5700`；挂反代子路径时写 `https://example.com/ql`（不要带 `/open`，插件会自己拼） |
-| `QL_CLIENT_ID` / `QL_CLIENT_SECRET` | 面板「系统设置 → 应用设置」创建的应用凭据 |
-| `QL_CLI_PATH` | 可选，覆盖内置 `vendor/ql.js` |
+运行期改配置：模型调 `ql_config action=set ...`，写入配置文件并即时重登录。
 
-应用需要勾选要用的 scope：`crons`、`scripts`、`logs`、`envs`、`configs`、`subscriptions`、`dependencies`、`dashboard`。
+## 认证机制
+
+- `GET /open/auth/token?client_id=&client_secret=` 换取 Bearer token，内存缓存，`expiration` 前余量 60s 自动续期；
+- 任何请求遇 HTTP 401 自动重登一次后重试；
+- 面板对 token 接口限流 100 次/15 分钟，异常不会打爆；
+- 应用需在面板「系统设置 → 应用设置」勾选对应权限（crons/envs/scripts/logs/subscriptions/dependencies），401 `暂无权限` 即缺 scope。
+
+## 侧边栏交互面板
+
+插件带 web 半区（`client.js`），在 DSH 左侧边栏注册「**青龙面板**」入口（ql 双栏图标），点开是设置页：
+
+- **面板地址（IP + 端口）**、**Client ID**、**Client Secret** 三个输入框，回填真实值（不脱敏）；
+- **保存并测试**：写入 `~/.dsh/ql-panel.json` → 热更新内存配置 → 服务端立刻登录探测（登录 + 一次真实任务读取），结果原地显示（耗时 / token 有效期 / 任务接口可达性）；
+- **测试连接** / **重新加载**：独立探测、重读配置；
+- 字段被环境变量（`QL_URL` / `QL_CLIENT_ID` / `QL_CLIENT_SECRET`）固定时显示「已被环境变量固定」，保存自动忽略被锁字段；
+- 顶部「已配置 / 未配置」徽章；底部显示 token 状态与配置文件路径；
+- 测试由宿主代发（同源 `/ql-panel/api/*`），无 CORS 问题，凭据不出本机。
+
+宿主路由：`GET|POST /ql-panel/api/config`（读真实值+locked+ready / 保存+探测）、`POST /ql-panel/api/test`、`GET /ql-panel/api/status`。
+
+## 自检（离线，不需要真实面板）
+
+```bash
+node tools/selftest.mjs
+```
+
+5 个用例：token 登录与刷新、GET config 真实值回填、POST config 保存即探测落盘、env 锁定字段忽略提交值、test 端点不改配置。
+
+## 已知面板侧问题
+
+- 青龙 2.24.0 的 `GET /open/crons/detail`（按 log_path 查询）会 500（面板侧 bug）；本插件的 `ql_task_get` 走 `GET /open/crons/{id}`，不受影响；
+- 应用需在面板「系统设置 → 应用设置」勾选所需 scope（crons/envs/scripts/logs/subscriptions/dependencies），缺 scope 时对应请求 401「暂无权限」。
 
 ## 安装
 
-### 容器（本仓库镜像）
-
-```bash
-echo dsh-qinglong-cli >> plugins/enabled.txt
-make build PLUGINS=1
-PUBLIC_HOST=<host:port> make up PLUGINS=1
+```text
+DSH → plugin_manager → install_bundle target=<本目录绝对路径>
 ```
 
-容器启动时 `scripts/install-plugins.sh` 会 `dsh plugin add` 并把内核复制到 profile，凭据走 compose 环境变量传入。
+宿主会把包加入 profile（`dsh.profile.bundles`），HMR 开启时立即生效；重启后亦常驻。版本适配：`engines.dsh >=0.3.0-rc.2 <0.5.0-0`。
 
-### 桌面
+## 安全边界
 
-```bash
-dsh plugin --profile desktop add file:/path/to/plugins/dsh-qinglong-cli
-```
-
-然后写 `~/.dsh/qinglong-cli.json`，重启 DSH。
-
-## 用法示例
-
-```
-qlcli { args:["task","list"], query:{page:1,size:20} }
-qlcli { args:["task","run"], data:[22,23] }
-qlcli { args:["task","log-files","22"] }
-qlcli { args:["script","get"], query:{path:"checkin/sf", file:"sf_signin.py"} }
-qlcli { args:["script","update"], data:{path:"checkin/sf",filename:"sf_signin.py",content:"..."} }
-qlcli { args:["api","request","GET","/open/crons/22"] }
-```
-
-## 已知青龙服务端问题
-
-`task detail`（`GET /open/crons/detail`）在青龙 2.24.0 上必 500：
-
-```
-{"code":500,"message":"WHERE parameter \"log_path\" has invalid \"undefined\" value"}
-```
-
-这是面板侧 bug，与 CLI 无关。改用 `GET /open/crons/:id`：
-
-```
-qlcli { args:["api","request","GET","/open/crons/26"] }
-```
-
-## 自检
-
-```bash
-npm test
-```
-
-三个用例，都不需要真实面板：
-
-- `tools/selftest.mjs`：mock 面板绑在 `127.0.0.1`（回环直通路径），覆盖 token、任务列表、脚本列表、帮助、路由表。
-- `tools/selftest-prefix.mjs`：mock 面板绑在 `127.0.0.2` 并挂在 `/ql` 子路径 —— `127.0.0.2` 不在回环白名单，强制走转发分支，断言中转地址保留前缀、上游收到 `/ql/open/*`、且没有裸 `/open` 请求。
-- `tools/selftest-config.mjs`：假 ctx 拿插件注册的 HTTP 路由，验证 `GET/POST /qinglong/config` 返回真实值（不脱敏）、落盘 0600、保存后无需重启即可用、环境变量存在时 `locked` 标记正确。
-
-## 目录
-
-```
-index.js             服务端：relay + token + 4 个工具 + /qinglong/config|test 路由
-client.js            客户端：侧边栏「青龙」入口 + 设置页
-vendor/ql.js         官方 @whyour/qinglong-cli 0.1.4 的 npm bundle（Apache-2.0）
-cordis.patch.yml     插件自带 bundle patch
-dsh-install.sh       容器内后置安装（复制内核 + 写 profile patch）
-tools/selftest*.mjs  三个离线自检
-```
-
-`vendor/ql.js` 来源与校验值见 [PROVENANCE.md](vendor/PROVENANCE.md)。
+- 只放行青龙 OpenAPI（`/open/` 前缀），不触碰面板宿主文件系统；
+- 写操作（建/删/改/运行）默认走 DSH 宿主审批策略，插件自身不做任何免审批设定；
+- token 仅驻内存，不落盘；配置文件中为应用凭据，权限继承用户目录。
